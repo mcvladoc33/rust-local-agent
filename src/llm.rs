@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const N_BATCH: usize = 512;
+pub const N_BATCH: usize = 512;
 
 pub struct Stats {
     pub prompt_tokens: usize,
@@ -71,6 +71,27 @@ const BOUNDARY_MARGIN: usize = 4;
 struct Checkpoint {
     tokens: Vec<LlamaToken>,
     state: SeqState,
+}
+
+/// Найбільша довжина знімка стану в токенах; 0 вимикає кеш.
+///
+/// Gemma 4 має ковзне вікно уважання 512 токенів. Виміряно: відновлення знімка до вікна
+/// точне (KL 0 на межах 1-512), після нього відхиляється (KL 0.008 на 513, 0.032 на 600,
+/// 0.013 на 806) при підлозі шуму 0.008 від зміни розміру чанка. Причину не встановлено
+/// (клітинки старші за вікно не зберігаються, `state_write` у llama.cpp; можливо порядок
+/// підсумовування, можливо втрата інформації), далі не досліджується (3.11 закрито).
+/// Тому для Gemma беремо лише префікси з запасом під вікно. У Qwen (гібрид з рекурентними
+/// шарами) відновлення точне на будь-якій довжині.
+pub fn cache_limit(family: Family) -> usize {
+    match family {
+        Family::Qwen => usize::MAX,
+        Family::Gemma => 448,
+    }
+}
+
+/// Чи кешує сімейство хоч щось.
+pub fn uses_prefix_cache(family: Family) -> bool {
+    cache_limit(family) > 0
 }
 
 /// Найдовший знімок, з якого починається новий запит.
@@ -161,6 +182,19 @@ impl Engine {
     }
 }
 
+/// Спосіб обробки запиту в діагностиці кешу.
+#[derive(Debug, Clone, Copy)]
+pub enum Probe {
+    /// Один суцільний прохід.
+    Whole,
+    /// Суцільний прохід чанками по стількох токенів: нешкідливе збурення для виміру шуму.
+    WholeChunked(usize),
+    /// Два проходи: `[0, cut)` і `[cut, len)`.
+    Split(usize),
+    /// Як `Split`, але між проходами стан зберігається й відновлюється.
+    SplitRestored(usize),
+}
+
 pub struct Session<'a> {
     engine: &'a Engine,
     ctx: LlamaContext<'a>,
@@ -196,10 +230,26 @@ impl Session<'_> {
         from: usize,
         to: usize,
     ) -> Result<()> {
-        for (i, chunk) in tokens[from..to].chunks(N_BATCH).enumerate() {
+        self.decode_chunked(batch, tokens, from, to, N_BATCH)
+    }
+
+    /// Те саме, але чанками по `chunk` токенів (`chunk` ≤ `N_BATCH`).
+    fn decode_chunked(
+        &mut self,
+        batch: &mut LlamaBatch,
+        tokens: &[LlamaToken],
+        from: usize,
+        to: usize,
+        chunk_size: usize,
+    ) -> Result<()> {
+        ensure!(
+            0 < chunk_size && chunk_size <= N_BATCH,
+            "хибний чанк {chunk_size}"
+        );
+        for (i, chunk) in tokens[from..to].chunks(chunk_size).enumerate() {
             batch.clear();
             for (j, &token) in chunk.iter().enumerate() {
-                let pos = from + i * N_BATCH + j;
+                let pos = from + i * chunk_size + j;
                 batch.add(token, i32::try_from(pos)?, &[0], pos + 1 == tokens.len())?;
             }
             self.ctx.decode(batch)?;
@@ -224,6 +274,99 @@ impl Session<'_> {
             .min(tokens.len() - 1)
     }
 
+    /// Обробляє весь запит; після виклику в контексті є логіти останнього токена.
+    /// Дає токени запиту, скільки взято з кешу, і час обробки.
+    fn prefill(
+        &mut self,
+        cfg: &Config,
+        system: &str,
+        user: &str,
+        batch: &mut LlamaBatch,
+    ) -> Result<(Vec<LlamaToken>, usize, Duration)> {
+        let engine = self.engine;
+        let tokens = engine.tokenize(&engine.family.prompt(system, user));
+        ensure!(
+            !tokens.is_empty() && tokens.len() + cfg.max_tokens <= cfg.n_ctx as usize,
+            "запит ({} токенів) не вміщується в контекст",
+            tokens.len()
+        );
+
+        let started = Instant::now();
+        if cache_limit(engine.family) == 0 {
+            self.ctx.clear_kv_cache();
+            self.decode(batch, &tokens, 0, tokens.len())?;
+            return Ok((tokens, 0, started.elapsed()));
+        }
+
+        let limit = cache_limit(engine.family);
+        let reused = self.restore(&tokens);
+        let mut done = reused;
+
+        let system_end = self.boundary(&tokens, system, "");
+        if done < system_end {
+            self.decode(batch, &tokens, done, system_end)?;
+            if system_end <= limit {
+                self.system = Some(self.checkpoint(&tokens[..system_end])?);
+            }
+            done = system_end;
+        }
+        let stable_end = self.boundary(&tokens, system, user);
+        if done < stable_end {
+            self.decode(batch, &tokens, done, stable_end)?;
+            if stable_end <= limit {
+                self.latest = Some(self.checkpoint(&tokens[..stable_end])?);
+            }
+            done = stable_end;
+        }
+        self.decode(batch, &tokens, done, tokens.len())?;
+        Ok((tokens, reused, started.elapsed()))
+    }
+
+    /// Діагностика: логіти останнього токена запиту за заданим способом обробки.
+    /// Усі способи починають із порожнього контексту й не торкаються знімків сесії.
+    pub fn probe_logits(
+        &mut self,
+        cfg: &Config,
+        system: &str,
+        user: &str,
+        probe: Probe,
+    ) -> Result<Vec<f32>> {
+        let engine = self.engine;
+        let tokens = engine.tokenize(&engine.family.prompt(system, user));
+        ensure!(
+            !tokens.is_empty() && tokens.len() + cfg.max_tokens <= cfg.n_ctx as usize,
+            "запит ({} токенів) не вміщується в контекст",
+            tokens.len()
+        );
+        let mut batch = LlamaBatch::new(N_BATCH, 1);
+        self.ctx.clear_kv_cache();
+        match probe {
+            Probe::Whole => self.decode(&mut batch, &tokens, 0, tokens.len())?,
+            Probe::WholeChunked(size) => {
+                self.decode_chunked(&mut batch, &tokens, 0, tokens.len(), size)?
+            }
+            Probe::Split(cut) | Probe::SplitRestored(cut) => {
+                ensure!(0 < cut && cut < tokens.len(), "cut {cut} поза запитом");
+                self.decode(&mut batch, &tokens, 0, cut)?;
+                if matches!(probe, Probe::SplitRestored(_)) {
+                    // Те саме обчислення, але стан пройшов через знімок.
+                    let saved = self.checkpoint(&tokens[..cut])?;
+                    self.ctx.clear_kv_cache();
+                    self.ctx.state_seq_set(&saved.state, 0)?;
+                }
+                self.decode(&mut batch, &tokens, cut, tokens.len())?;
+            }
+        }
+        Ok(self.ctx.get_logits_ith(batch.n_tokens() - 1).to_vec())
+    }
+
+    /// Логіти першого токена відповіді: для перевірки кешу без шуму вибору.
+    pub fn first_logits(&mut self, cfg: &Config, system: &str, user: &str) -> Result<Vec<f32>> {
+        let mut batch = LlamaBatch::new(N_BATCH, 1);
+        self.prefill(cfg, system, user, &mut batch)?;
+        Ok(self.ctx.get_logits_ith(batch.n_tokens() - 1).to_vec())
+    }
+
     /// `grammar` (GBNF з коренем `root`) обмежує форму відповіді.
     pub fn generate(
         &mut self,
@@ -235,32 +378,8 @@ impl Session<'_> {
     ) -> Result<Stats> {
         let engine = self.engine;
         let vocab = engine.model.vocab();
-        let tokens = engine.tokenize(&engine.family.prompt(system, user));
-        ensure!(
-            !tokens.is_empty() && tokens.len() + cfg.max_tokens <= cfg.n_ctx as usize,
-            "запит ({} токенів) не вміщується в контекст",
-            tokens.len()
-        );
-
-        let started = Instant::now();
         let mut batch = LlamaBatch::new(N_BATCH, 1);
-        let reused = self.restore(&tokens);
-        let mut done = reused;
-
-        let system_end = self.boundary(&tokens, system, "");
-        if done < system_end {
-            self.decode(&mut batch, &tokens, done, system_end)?;
-            self.system = Some(self.checkpoint(&tokens[..system_end])?);
-            done = system_end;
-        }
-        let stable_end = self.boundary(&tokens, system, user);
-        if done < stable_end {
-            self.decode(&mut batch, &tokens, done, stable_end)?;
-            self.latest = Some(self.checkpoint(&tokens[..stable_end])?);
-            done = stable_end;
-        }
-        self.decode(&mut batch, &tokens, done, tokens.len())?;
-        let prompt_time = started.elapsed();
+        let (tokens, reused, prompt_time) = self.prefill(cfg, system, user, &mut batch)?;
 
         let mut grammar = grammar
             .map(|text| LlamaSampler::grammar(&engine.model, text, "root"))

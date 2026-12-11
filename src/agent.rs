@@ -26,6 +26,7 @@ Tools:
 {"tool":"test","args":{}}
 {"tool":"done","args":{"summary":"short, in Ukrainian"}}
 Rules: read a file before changing it. Never invent external crate methods: look them up with docs.
+replace_in_file: old is 1-3 lines copied exactly from read_file; to rewrite a whole file use write_file. Do not edit Cargo.toml unless the task needs it.
 Write tests for new code. Fix compiler warnings: call an unused function from main. #[allow] is forbidden. After changes run test, only then done."#;
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -81,18 +82,68 @@ pub fn diff(path: &str, old: &str, new: &str) -> String {
 pub fn replace_once(text: &str, old: &str, new: &str) -> Result<String> {
     ensure!(!old.is_empty(), "old не може бути порожнім");
     // Модель пише `\n`, а файл у Windows може мати `\r\n`.
-    let (old, new) = if text.contains("\r\n") {
-        let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
-        (crlf(old), crlf(new))
-    } else {
-        (old.to_owned(), new.to_owned())
+    let crlf = text.contains("\r\n");
+    let fix = |s: &str| {
+        if crlf {
+            s.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            s.to_owned()
+        }
     };
-    let count = text.matches(&old).count();
+    let (mut old_text, mut new_text) = (fix(old), fix(new));
+    let mut count = text.matches(&old_text).count();
+    if count == 0 {
+        // Модель часто дописує кінцевий перенос рядка, якого у файлі немає.
+        let strip = |s: &str| s.trim_end_matches(['\r', '\n']).to_owned();
+        let (shorter, replacement) = (strip(&old_text), strip(&new_text));
+        if !shorter.is_empty() && text.matches(&shorter).count() == 1 {
+            (old_text, new_text, count) = (shorter, replacement, 1);
+        }
+    }
+    if count == 0 {
+        let missing = old
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !text.contains(line));
+        let hint = "Скопіюй 1-3 рядки точно з read_file або перепиши файл через write_file";
+        match missing {
+            Some(line) => bail!(
+                "old не знайдено: у файлі немає рядка `{}`. {hint}",
+                clip(line, 80)
+            ),
+            None => bail!("old не знайдено: рядки є, але не підряд. {hint}"),
+        }
+    }
     ensure!(
         count == 1,
-        "фрагмент old знайдено {count} разів, потрібно 1"
+        "фрагмент old знайдено {count} разів: додай сусідні рядки, щоб він був унікальним"
     );
-    Ok(text.replacen(&old, &new, 1))
+    Ok(text.replacen(&old_text, &new_text, 1))
+}
+
+/// Прибирає шум, що не стосується коду: попередження про невикористані залежності
+/// (залежностями керує людина) і підсумкові рядки «generated N warnings».
+pub fn strip_noise(log: &str) -> String {
+    let mut skipping = false;
+    let mut kept = Vec::new();
+    for line in log.lines() {
+        if line.starts_with("warning: unused dependency") {
+            skipping = true;
+            continue;
+        }
+        if skipping {
+            if line.trim().is_empty() {
+                skipping = false;
+            } else {
+                continue;
+            }
+        }
+        if line.starts_with("warning: `") && line.contains(" generated ") {
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
 }
 
 fn clip(text: &str, max_chars: usize) -> String {
@@ -183,15 +234,17 @@ impl Session<'_> {
             "користувач відхилив запуск"
         );
         let mut out = tools::cargo(&self.root, args, TIMEOUT)?;
+        out.log = strip_noise(&out.log);
         let mut warned = false;
         // `cargo test` не показує, що код невикористаний у звичайній збірці.
         if out.success && args[0] == "test" {
             let check = tools::cargo(&self.root, &["check", "--color=never"], TIMEOUT)?;
-            warned = has_warnings(&check.log);
+            let check_log = strip_noise(&check.log);
+            warned = has_warnings(&check_log);
             out.success = check.success;
             if warned || !check.success {
                 out.log.push_str("\ncargo check:\n");
-                out.log.push_str(&check.log);
+                out.log.push_str(&check_log);
             }
         }
         let mut report = tools::filter_log(&out.log, 60);
@@ -366,6 +419,37 @@ mod tests {
             replace_once("1\r\n2\r\n", "1\n2", "3\n4").unwrap(),
             "3\r\n4\r\n"
         );
+    }
+
+    #[test]
+    fn replace_tolerates_trailing_newline_and_explains_misses() {
+        // У файлі немає кінцевого переносу, а модель його дописала.
+        assert_eq!(
+            replace_once("fn a() {}\nfn b() {}", "fn b() {}\n", "fn c() {}\n").unwrap(),
+            "fn a() {}\nfn c() {}"
+        );
+        let error = replace_once("fn a() {}", "fn zzz() {}", "x").unwrap_err();
+        let text = format!("{error}");
+        assert!(
+            text.contains("fn zzz() {}") && text.contains("write_file"),
+            "{text}"
+        );
+        let two = replace_once("a\nb\na", "a", "c").unwrap_err();
+        assert!(format!("{two}").contains("2 разів"));
+    }
+
+    #[test]
+    fn noise_hides_unused_dependency_warnings_only() {
+        let log = "warning: unused dependency `clap`\n --> Cargo.toml:7:1\n  |\n7 | clap = \"1\"\n  |\nhelp: consider removing\n\n\
+warning: unused variable: `x`\n --> src/main.rs:2:9\n\n\
+warning: `ram` (bin \"ram\") generated 2 warnings\n";
+        let clean = strip_noise(log);
+        assert!(!clean.contains("clap") && !clean.contains("generated"));
+        assert!(clean.contains("unused variable"));
+        assert!(has_warnings(&clean));
+        assert!(!has_warnings(&strip_noise(
+            &log[..log.find("warning: unused variable").unwrap()]
+        )));
     }
 
     #[test]
