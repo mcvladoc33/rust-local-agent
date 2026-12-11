@@ -1,0 +1,95 @@
+# rust-local-agent
+
+Локальний агент для Rust в одному бінарнику: llama.cpp усередині, лише CPU, Windows 11 і Linux.
+Моделі: Qwen3.5-4B і Gemma 4 E4B (GGUF). Усе працює офлайн, окрім завантаження нових крейтів.
+
+Стан розробки, карта коду та журнал змін: [`AGENT.md`](AGENT.md).
+
+## Вимоги
+**Windows 11** (PowerShell):
+
+    winget install Rustlang.Rustup
+    winget install Kitware.CMake
+    winget install LLVM.LLVM
+    winget install Microsoft.VisualStudio.2022.BuildTools
+
+У Visual Studio Installer увімкни «Desktop development with C++».
+Якщо bindgen не знаходить libclang:
+
+    $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+
+**Ubuntu/Debian:**
+
+    sudo apt install build-essential cmake clang libclang-dev
+    # Rust: https://rustup.rs
+
+## Моделі
+Ваги в репозиторій не входять. Поклади GGUF у `models/` і вкажи файл у `config.toml`:
+
+- `Qwen3.5-4B-UD-Q4_K_XL.gguf` (типова)
+- `gemma-4-E4B-it-UD-Q4_K_XL.gguf`
+
+Сімейство шаблону чату визначається за назвою файлу: у ній має бути `qwen` або `gemma`.
+
+## Налаштування
+`config.toml` (відсутній файл означає значення за замовчуванням, невідомі ключі дають помилку):
+
+| Ключ | За замовчуванням | Опис |
+|---|---|---|
+| `model` | `models/Qwen3.5-4B-UD-Q4_K_XL.gguf` | шлях до GGUF |
+| `threads` | `4` | потоки CPU (на 4-ядерному i5 шість було повільніше) |
+| `n_ctx` | `4096` | розмір контексту в токенах |
+| `max_tokens` | `1024` | межа довжини відповіді, має бути менша за `n_ctx` |
+| `temperature` | `0.2` | температура вибору токенів |
+
+## Команди
+Усі команди запускають з кореня проєкту (там лежить `config.toml`).
+
+    cargo run --release -- plan "CLI для підрахунку слів"
+    cargo run --release -- chat
+    cargo run --release -- task testing_agent\demo "додай функцію суми з тестом"
+    cargo run --release -- check шлях/до/проєкту
+    cargo run --release -- docs . llama-cpp-2 tokenize
+
+| Команда | Що робить |
+|---|---|
+| `plan <задача>` | дає дерево файлів, підзадачі й крейти; код не пише |
+| `chat` | розмова в терміналі, кожне питання незалежне; `/exit` виходить |
+| `task <тека> <завдання>` | агент читає, змінює файли, запускає `cargo check/test` у проєкті (до 12 кроків) |
+| `check <тека>` | `cargo check --all-targets` з відфільтрованим логом |
+| `docs <тека> <крейт> <назва>` | публічні сигнатури з вихідників тієї версії крейта, що в `Cargo.lock` |
+
+Тестові проєкти для `task` створюй у `testing_agent/<назва>`:
+
+    cargo new testing_agent\demo
+
+### Безпека `task`
+- Кожен запис файлу показується як diff і потребує `y`. Кожен запуск `cargo check/test` теж.
+- Шляхи поза проєктом (`..`, абсолютні, символічні посилання назовні) заборонені.
+- `#[allow(...)]` у новому коді відхиляється; `done` заборонений, доки `test` не пройшов без попереджень.
+- Пісочниці немає: `cargo check/test` виконують код проєкту та залежностей. Дивись diff перед `y`.
+
+## Тести
+
+    cargo test
+    cargo clippy --all-targets
+
+Дві перевірки потребують файлів моделей і за замовчуванням пропускаються (`#[ignore]`).
+У PowerShell змінні середовища задають окремим рядком.
+
+Відповідь із кешем початку запиту має збігатися з відповіддю без нього:
+
+    $env:AGENT_TEST_MODEL = "models\Qwen3.5-4B-UD-Q4_K_XL.gguf"
+    cargo test --release --test prefix_cache -- --ignored
+
+Граматика викликів і службові токени на словниках Qwen і Gemma. Потрібні файли
+`ggml-vocab-qwen35.gguf` та `ggml-vocab-gemma-4.gguf`. Тест читає лише словник,
+тому підійдуть і справжні моделі під цими іменами (жорсткі посилання не копіюють файли):
+
+    mkdir vocab_test
+    New-Item -ItemType HardLink -Path vocab_test\ggml-vocab-qwen35.gguf -Target models\Qwen3.5-4B-UD-Q4_K_XL.gguf
+    New-Item -ItemType HardLink -Path vocab_test\ggml-vocab-gemma-4.gguf -Target models\gemma-4-E4B-it-UD-Q4_K_XL.gguf
+    $env:AGENT_VOCAB_DIR = "vocab_test"
+    cargo test --test vocab -- --ignored
+
+На Linux: `AGENT_VOCAB_DIR=<тека> cargo test --test vocab -- --ignored`.

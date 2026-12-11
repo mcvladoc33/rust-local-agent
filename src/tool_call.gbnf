@@ -1,0 +1,13 @@
+root ::= "{" ws "\"tool\":" ws call ws "}"
+call ::= read | write | replace | docs | check | test | done
+read ::= "\"read_file\"," ws "\"args\":" ws "{" ws "\"path\":" ws string ws "}"
+write ::= "\"write_file\"," ws "\"args\":" ws "{" ws "\"path\":" ws string "," ws "\"content\":" ws string ws "}"
+replace ::= "\"replace_in_file\"," ws "\"args\":" ws "{" ws "\"path\":" ws string "," ws "\"old\":" ws string "," ws "\"new\":" ws string ws "}"
+docs ::= "\"docs\"," ws "\"args\":" ws "{" ws "\"krate\":" ws string "," ws "\"query\":" ws string ws "}"
+check ::= "\"check\"," ws "\"args\":" ws "{}"
+test ::= "\"test\"," ws "\"args\":" ws "{}"
+done ::= "\"done\"," ws "\"args\":" ws "{" ws "\"summary\":" ws string ws "}"
+string ::= "\"" char* "\""
+char ::= [^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" hex hex hex hex)
+hex ::= [0-9a-fA-F]
+ws ::= [ \n]?

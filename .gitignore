@@ -1,0 +1,22 @@
+/target
+/models
+/testing_agent
+/vocab_test
+
+# Локальні налаштування та секрети
+.env
+*.local
+config.local.toml
+
+# Редактор та ОС
+.vscode/*
+!.vscode/settings.json
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Тимчасові файли
+*.bak
+*.tmp
+*.log

@@ -1,0 +1,135 @@
+use anyhow::{Context, Result, bail};
+use std::{
+    fs,
+    io::{Read, Seek},
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+use wait_timeout::ChildExt;
+
+/// Відносний шлях усередині проєкту, без `..` і абсолютних шляхів.
+pub fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
+    let path = Path::new(relative);
+    let normal = path
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    if !normal {
+        bail!("шлях поза проєктом: {relative}");
+    }
+    Ok(root.join(path))
+}
+
+/// Залишає блоки `error`/`warning` та підсумки тестів.
+pub fn filter_log(log: &str, max_lines: usize) -> String {
+    let mut keep = false;
+    let mut lines = Vec::new();
+    for line in log.lines() {
+        if line.starts_with("error") || line.starts_with("warning") {
+            keep = true;
+        } else if line.trim().is_empty() {
+            keep = false;
+        }
+        if keep || line.starts_with("test result") || line.contains("panicked at") {
+            lines.push(line);
+        }
+    }
+    lines.truncate(max_lines);
+    lines.join("\n")
+}
+
+pub struct Outcome {
+    pub success: bool,
+    pub log: String,
+}
+
+/// Вивід іде у файл, щоб довгий лог не заблокував процес.
+pub fn cargo(dir: &Path, args: &[&str], timeout: Duration) -> Result<Outcome> {
+    let log_path = std::env::temp_dir().join(format!(
+        "agent-{}-{}.log",
+        std::process::id(),
+        std::time::UNIX_EPOCH.elapsed()?.as_nanos()
+    ));
+    let mut file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&log_path)?;
+    let mut child = Command::new("cargo")
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(file.try_clone()?)
+        .spawn()
+        .context("не вдалося запустити cargo")?;
+    let status = child.wait_timeout(timeout)?;
+    if status.is_none() {
+        child.kill()?;
+        child.wait()?;
+    }
+    let mut bytes = Vec::new();
+    file.rewind()?;
+    file.read_to_end(&mut bytes)?;
+    drop(file);
+    fs::remove_file(&log_path)?;
+    let Some(status) = status else {
+        bail!("cargo {args:?}: перевищено таймаут");
+    };
+    Ok(Outcome {
+        success: status.success(),
+        log: String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+
+/// Факти з машини користувача, щоб модель не брала версії з пам'яті.
+pub fn toolchain_facts() -> Result<String> {
+    let mut facts = String::new();
+    for tool in ["rustc", "cargo"] {
+        let out = Command::new(tool)
+            .arg("--version")
+            .output()
+            .with_context(|| format!("не вдалося запустити {tool}"))?;
+        if !out.status.success() {
+            bail!("{tool} --version завершився з помилкою");
+        }
+        facts.push_str(String::from_utf8_lossy(&out.stdout).trim());
+        facts.push('\n');
+    }
+    Ok(facts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_escape() {
+        let root = Path::new("project");
+        assert!(safe_path(root, "src/main.rs").is_ok());
+        assert!(safe_path(root, "../secret").is_err());
+        assert!(safe_path(root, "/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn keeps_only_diagnostics() {
+        let log = "   Compiling a\nerror[E0599]: no method\n --> src/main.rs:1\n\nnoise";
+        assert_eq!(
+            filter_log(log, 10),
+            "error[E0599]: no method\n --> src/main.rs:1"
+        );
+        assert_eq!(filter_log(log, 1), "error[E0599]: no method");
+    }
+
+    #[test]
+    fn reports_installed_versions() {
+        let facts = toolchain_facts().unwrap();
+        assert!(facts.starts_with("rustc ") && facts.contains("\ncargo "));
+    }
+
+    #[test]
+    fn runs_cargo() {
+        let out = cargo(Path::new("."), &["--version"], Duration::from_secs(60)).unwrap();
+        assert!(out.success && out.log.starts_with("cargo "));
+    }
+}
