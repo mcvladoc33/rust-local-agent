@@ -15,17 +15,18 @@ const MAX_FAILED_BUILDS: usize = 3;
 const MAX_RESULT_CHARS: usize = 4000;
 const TIMEOUT: Duration = Duration::from_secs(900);
 
-const SYSTEM: &str = r#"Ти агент-програміст Rust. Відповідай РІВНО одним JSON-об'єктом на один крок.
-Інструменти:
+/// Англійською, бо українські правила займають удвічі більше токенів.
+const SYSTEM: &str = r#"You are a Rust coding agent. Reply with EXACTLY one JSON object per step.
+Tools:
 {"tool":"read_file","args":{"path":"src/main.rs"}}
-{"tool":"write_file","args":{"path":"src/x.rs","content":"..."}}
+{"tool":"write_file","args":{"path":"src/main.rs","content":"..."}}
 {"tool":"replace_in_file","args":{"path":"src/main.rs","old":"...","new":"..."}}
-{"tool":"docs","args":{"krate":"назва","query":"метод"}}
+{"tool":"docs","args":{"krate":"name","query":"method"}}
 {"tool":"check","args":{}}
 {"tool":"test","args":{}}
-{"tool":"done","args":{"summary":"коротко українською"}}
-Правила: спершу читай файл, потім змінюй. Не вигадуй методи зовнішніх крейтів: шукай через docs.
-До нового коду пиши тести. Попередження компілятора треба виправити: невикористану функцію виклич з main. #[allow] заборонено. Після змін запусти test, і лише тоді done."#;
+{"tool":"done","args":{"summary":"short, in Ukrainian"}}
+Rules: read a file before changing it. Never invent external crate methods: look them up with docs.
+Write tests for new code. Fix compiler warnings: call an unused function from main. #[allow] is forbidden. After changes run test, only then done."#;
 
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(tag = "tool", content = "args", rename_all = "snake_case")]
@@ -390,6 +391,15 @@ mod tests {
             content: "#![allow(dead_code)]\nfn main() {}\n".into(),
         };
         assert!(session.execute(&silence).is_err());
+    }
+
+    #[test]
+    fn system_prompt_examples_are_valid_calls() {
+        let examples: Vec<&str> = SYSTEM.lines().filter(|l| l.starts_with('{')).collect();
+        assert_eq!(examples.len(), 7);
+        for example in examples {
+            assert!(serde_json::from_str::<Call>(example).is_ok(), "{example}");
+        }
     }
 
     #[test]

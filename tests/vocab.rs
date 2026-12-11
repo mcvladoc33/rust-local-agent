@@ -55,7 +55,10 @@ fn grammar_and_turn_tokens() {
             true
         };
         assert!(walk(r#"{"tool":"check","args":{}}"#), "{file}");
-        assert!(walk(r#"{"tool": "read_file", "args": {"path": "src/main.rs"}}"#), "{file}");
+        assert!(
+            walk(r#"{"tool": "read_file", "args": {"path": "src/main.rs"}}"#),
+            "{file}"
+        );
         assert!(!walk(r#"{"tool":"delete_all","args":{}}"#), "{file}");
     }
 }

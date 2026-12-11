@@ -82,6 +82,11 @@ pub fn cargo(dir: &Path, args: &[&str], timeout: Duration) -> Result<Outcome> {
     })
 }
 
+/// `rustc 1.2.3 (хеш дата)` → `rustc 1.2.3`: хеш лише займає токени.
+fn short_version(line: &str) -> &str {
+    line.split(" (").next().unwrap_or(line).trim()
+}
+
 /// Факти з машини користувача, щоб модель не брала версії з пам'яті.
 pub fn toolchain_facts() -> Result<String> {
     let mut facts = String::new();
@@ -93,7 +98,7 @@ pub fn toolchain_facts() -> Result<String> {
         if !out.status.success() {
             bail!("{tool} --version завершився з помилкою");
         }
-        facts.push_str(String::from_utf8_lossy(&out.stdout).trim());
+        facts.push_str(short_version(&String::from_utf8_lossy(&out.stdout)));
         facts.push('\n');
     }
     Ok(facts)
@@ -125,6 +130,18 @@ mod tests {
     fn reports_installed_versions() {
         let facts = toolchain_facts().unwrap();
         assert!(facts.starts_with("rustc ") && facts.contains("\ncargo "));
+    }
+
+    #[test]
+    fn drops_commit_hash_from_version() {
+        assert_eq!(
+            short_version("cargo 1.2.3 (abc 2026-01-01)\n"),
+            "cargo 1.2.3"
+        );
+        assert_eq!(
+            short_version("rustc 1.2.3-nightly\n"),
+            "rustc 1.2.3-nightly"
+        );
     }
 
     #[test]
