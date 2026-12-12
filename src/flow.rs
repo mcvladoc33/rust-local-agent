@@ -104,6 +104,10 @@ pub struct Flow {
     docs_blocked: bool,
     /// Скільки наступних кроків дозволено лише `replace_in_file`.
     edit_only: u8,
+    /// `replace_in_file` нічого не змінив: прибрати його з вибору до наступного запису.
+    replace_blocked: bool,
+    /// Записи без змін після останнього справжнього запису.
+    pub unchanged: usize,
 }
 
 impl Default for Flow {
@@ -116,6 +120,8 @@ impl Default for Flow {
             failed_builds: 0,
             docs_blocked: false,
             edit_only: 0,
+            replace_blocked: false,
+            unchanged: 0,
         }
     }
 }
@@ -187,10 +193,27 @@ impl Flow {
         self.docs_blocked
     }
 
-    /// Упав assert: модель переписує весь файл і копіює помилку, тож лише точкова правка.
+    /// Після впалого assert, невикористаної функції чи запису без змін модель переписує
+    /// весь файл і копіює помилку, тож лише точкова правка.
     /// Дві спроби, щоб невдалий `old` не замкнув її назавжди.
-    pub fn on_failed_assert(&mut self) {
+    pub fn force_edit(&mut self) {
         self.edit_only = 2;
+        self.replace_blocked = false;
+    }
+
+    /// Той самий інструмент дав би той самий результат, тож наступний крок має бути іншим.
+    pub fn on_unchanged(&mut self, replaced: bool) {
+        self.unchanged += 1;
+        if replaced {
+            self.edit_only = 0;
+            self.replace_blocked = true;
+        } else {
+            self.force_edit();
+        }
+    }
+
+    pub fn replace_blocked(&self) -> bool {
+        self.replace_blocked
     }
 
     /// Чи обмежений цей крок; рахує використану спробу.
@@ -209,6 +232,8 @@ impl Flow {
         self.phase = Phase::Verify;
         self.docs_blocked = false;
         self.edit_only = 0;
+        self.replace_blocked = false;
+        self.unchanged = 0;
     }
 
     /// `warned` має сенс лише для `test` (попередження з додаткового `cargo check`).
@@ -376,10 +401,10 @@ mod tests {
     fn failed_assert_limits_two_steps_or_until_write() {
         let mut flow = Flow::default();
         assert!(!flow.take_edit_only());
-        flow.on_failed_assert();
+        flow.force_edit();
         assert!(flow.take_edit_only() && flow.take_edit_only());
         assert!(!flow.take_edit_only());
-        flow.on_failed_assert();
+        flow.force_edit();
         flow.on_write("a.rs");
         assert!(!flow.take_edit_only());
     }

@@ -19,6 +19,9 @@ pub const GRAMMAR: &str = include_str!("tool_call.gbnf");
 const MAX_STEPS: usize = 12;
 /// `test` запускається після кожного запису, тож 3 спроб на виправлення тесту замало.
 const MAX_FAILED_BUILDS: usize = 5;
+/// Далі модель лише повторюється, а кожен крок на CPU коштує хвилини.
+const MAX_UNCHANGED: usize = 3;
+const LOCK_PAUSE: Duration = Duration::from_secs(3);
 const MAX_RESULT_CHARS: usize = 4000;
 const TIMEOUT: Duration = Duration::from_secs(900);
 
@@ -181,6 +184,12 @@ pub fn has_warnings(log: &str) -> bool {
         .any(|l| l.starts_with("warning:") || l.starts_with("warning["))
 }
 
+/// `link.exe` не зміг відкрити вихідний `.exe`: у Windows його ще тримає інший процес
+/// (зазвичай антивірус після попереднього запуску).
+fn locked_output(log: &str) -> bool {
+    log.contains("LNK1104")
+}
+
 /// Скільки тестів пройшло за всіма рядками `test result:`.
 fn passed_tests(log: &str) -> usize {
     log.lines()
@@ -232,6 +241,9 @@ impl Session<'_> {
                     old.chars().count() <= MAX_RESULT_CHARS,
                     "файл великий: використай replace_in_file"
                 );
+                if content.trim_end() == old.trim_end() {
+                    self.flow.on_unchanged(false);
+                }
                 self.save(path, &file, &old, content)
             }
             Call::ReplaceInFile { path, old, new } => {
@@ -239,6 +251,9 @@ impl Session<'_> {
                 self.flow.allow_change(path, file.exists())?;
                 let text = fs::read_to_string(&file)?;
                 let changed = replace_once(&text, old, new)?;
+                if changed.trim_end() == text.trim_end() {
+                    self.flow.on_unchanged(true);
+                }
                 self.save(path, &file, &text, &changed)
             }
             Call::Docs { krate, query } => {
@@ -282,8 +297,9 @@ impl Session<'_> {
 
     fn save(&mut self, name: &str, file: &Path, old: &str, new: &str) -> Result<String> {
         let allows = |text: &str| text.matches("[allow(").count();
+        // Інакше модель витрачає крок (до 160 с) на той самий файл чи кінцевий перенос рядка.
         ensure!(
-            new != old,
+            new.trim_end() != old.trim_end(),
             "файл не змінився: новий вміст такий самий. Зміни рядок, що спричинив помилку"
         );
         ensure!(
@@ -315,8 +331,29 @@ impl Session<'_> {
         let (file, line) = panic_location(log)?;
         let source = fs::read_to_string(resolve(&self.root, &file).ok()?).ok()?;
         let code = function_around(&source, line)?;
+        // Помилка ОС: очікуване значення ні до чого, бо тест не відкрив свій файл.
+        let advice = if log.contains("Os { code:") {
+            "Тест залежить від шляху, якого на цій ОС немає або який не є файлом. Створи файл у самому тесті (своя назва в кожному):\nlet p = std::env::temp_dir().join(\"a.txt\"); std::fs::write(&p, \"a b\").unwrap();"
+        } else {
+            "left це те, що повернув код. Перевір, де помилка: у функції чи в очікуваному значенні тесту."
+        };
         Some(format!(
-            "\n\nТест у {file}, рядок {line}:\n{code}\nleft це те, що повернув код. Перевір, де помилка: у функції чи в очікуваному значенні тесту. Виправ через replace_in_file."
+            "\n\nТест у {file}, рядок {line}:\n{code}\n{advice} Виправ через replace_in_file."
+        ))
+    }
+
+    /// Для функції, яку кличуть лише тести: її код і рядок, де виклик був би доречним.
+    /// Саме лише попередження компілятора модель виправити не може.
+    fn unused_hint(&self, log: &str) -> Option<String> {
+        let (name, file, line) = unused_function(log)?;
+        let source = fs::read_to_string(resolve(&self.root, &file).ok()?).ok()?;
+        let code = function_around(&source, line)?;
+        let call = match similar_line(&source, &code) {
+            Some(line) => format!("замість коду, що робить те саме, у рядку `{line}`"),
+            None => "з main".to_owned(),
+        };
+        Some(format!(
+            "ЯК ВИПРАВИТИ: функцію `{name}` у {file} не викликає робочий код (тести не рахуються):\n{code}\nОдне з двох через replace_in_file: виклич `{name}` {call}; або видали цю функцію, а потім її тест."
         ))
     }
 
@@ -327,6 +364,11 @@ impl Session<'_> {
             "користувач відхилив запуск"
         );
         let mut out = tools::cargo(&self.root, args, TIMEOUT)?;
+        // Модель цього виправити не може: досить зачекати й зібрати ще раз.
+        if !out.success && locked_output(&out.log) {
+            std::thread::sleep(LOCK_PAUSE);
+            out = tools::cargo(&self.root, args, TIMEOUT)?;
+        }
         out.log = strip_noise(&out.log);
         let mut warned = false;
         // `cargo test` не показує, що код невикористаний у звичайній збірці.
@@ -364,7 +406,17 @@ impl Session<'_> {
             && let Some(hint) = self.assert_hint(&out.log)
         {
             report.push_str(&hint);
-            self.flow.on_failed_assert();
+            self.flow.force_edit();
+        }
+        // Без тестів треба дописати модуль, тож обмежувати крок точковою правкою не можна.
+        if warned
+            && !untested
+            && out.success
+            && let Some(hint) = self.unused_hint(&out.log)
+        {
+            // Перед логом: кінець довгого результату обрізається.
+            report = format!("{hint}\n{report}");
+            self.flow.force_edit();
         }
         Ok(clip(
             &format!("cargo {}: {status}\n{report}", args[0]),
@@ -381,22 +433,68 @@ fn panic_location(log: &str) -> Option<(String, usize)> {
     Some((file, parts.next()?.parse().ok()?))
 }
 
+/// Назва, файл і рядок із першого `warning: function `x` is never used`.
+fn unused_function(log: &str) -> Option<(String, String, usize)> {
+    let mut lines = log.lines();
+    let head = lines
+        .by_ref()
+        .find(|l| l.starts_with("warning: function") && l.ends_with("never used"))?;
+    let name = head.split('`').nth(1)?.to_owned();
+    let at = lines.next()?.trim_start().strip_prefix("--> ")?;
+    let mut parts = at.split(':');
+    let file = parts.next()?.replace('\\', "/");
+    Some((name, file, parts.next()?.parse().ok()?))
+}
+
+/// Вільні функції, які викликає код: `a(x)`, але не `x.a()` чи `T::a()`.
+fn calls(code: &str) -> Vec<&str> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    code.match_indices('(')
+        .filter_map(|(at, _)| {
+            let head = &code[..at];
+            let start = head.trim_end_matches(ident).len();
+            let (before, name) = head.split_at(start);
+            let free = name.starts_with(|c: char| c.is_ascii_lowercase())
+                && !before.ends_with(['.', ':'])
+                && !before.ends_with("fn ");
+            free.then_some(name)
+        })
+        .collect()
+}
+
+/// Рядок робочого коду поза `function`, що кличе те саме, що й вона.
+fn similar_line<'a>(source: &'a str, function: &str) -> Option<&'a str> {
+    let wanted = calls(function);
+    let product = source.split("#[cfg(test)]").next()?;
+    let outside = product.replace("\r\n", "\n");
+    let outside = outside.replacen(function, "", 1);
+    let found = outside
+        .lines()
+        .find(|line| calls(line).iter().any(|c| wanted.contains(c)))?;
+    product.lines().find(|l| *l == found).map(str::trim)
+}
+
 /// Функція, в якій рядок `line` (від 1), дослівно: з неї модель копіює `old`.
 fn function_around(source: &str, line: usize) -> Option<String> {
     let lines: Vec<&str> = source.lines().collect();
     let at = line.checked_sub(1).filter(|&i| i < lines.len())?;
-    let start = (0..=at)
-        .rev()
-        .find(|&i| lines[i].trim_start().starts_with("fn "))?;
+    let start = (0..=at).rev().find(|&i| {
+        let line = lines[i].trim_start();
+        line.strip_prefix("pub ").unwrap_or(line).starts_with("fn ")
+    })?;
+    if lines[start].trim_end().ends_with('}') {
+        return Some(lines[start].to_owned());
+    }
     let indent = lines[start].len() - lines[start].trim_start().len();
     let closing = format!("{}}}", " ".repeat(indent));
     let end = (at..lines.len()).find(|&i| lines[i] == closing)?;
     Some(lines[start..=end.min(start + 20)].join("\n"))
 }
 
-/// Граматика кроку: лише точкова правка після assert, без `docs` після повторів.
-fn grammar(docs_blocked: bool, edit_only: bool) -> String {
-    if edit_only {
+/// Граматика кроку: лише точкова правка після `force_edit`, без `docs` після повторів,
+/// без `done`, доки він заборонений.
+fn grammar(docs_blocked: bool, edit_only: bool, can_done: bool, no_replace: bool) -> String {
+    let rules = if edit_only {
         GRAMMAR
             .lines()
             .map(|l| {
@@ -413,6 +511,16 @@ fn grammar(docs_blocked: bool, edit_only: bool) -> String {
         GRAMMAR.replace(" docs |", "")
     } else {
         GRAMMAR.to_owned()
+    };
+    let rules = if no_replace && !edit_only {
+        rules.replace(" replace |", "")
+    } else {
+        rules
+    };
+    if can_done {
+        rules
+    } else {
+        rules.replace(" | done", "")
     }
 }
 
@@ -434,7 +542,13 @@ fn with_examples(session: &mut Session, task: &str) -> String {
                 session.flow.on_docs(&dep.package);
                 full = format!("{full}\n\n{example}");
             }
-            Ok(None) => {}
+            // Інакше модель напише код, отримає відмову без `docs` і згенерує його вдруге.
+            Ok(None) => {
+                full = format!(
+                    "{full}\n\nКрейт {}: перед кодом з ним виклич docs.",
+                    dep.package
+                );
+            }
             Err(error) => eprintln!("увага, приклад {} не додано: {error:#}", dep.package),
         }
     }
@@ -465,7 +579,12 @@ pub fn run(
         "{} не є проєктом cargo",
         root.display()
     );
-    let system = format!("{SYSTEM}\n\nФАКТИ:\n{}", tools::toolchain_facts()?);
+    // Без назви ОС модель пише в тестах `/dev/null` і на Windows.
+    let system = format!(
+        "{SYSTEM}\n\nФАКТИ:\n{}OS: {}",
+        tools::toolchain_facts()?,
+        std::env::consts::OS
+    );
     let mut session = Session::new(root.to_owned(), confirm);
     let mut context = engine.session(cfg)?;
     let mut history = Vec::new();
@@ -482,7 +601,13 @@ pub fn run(
             session.flow.phase().label()
         );
         let edit_only = session.flow.take_edit_only();
-        let rules = grammar(session.flow.docs_blocked(), edit_only);
+        let can_done = session.flow.allow_done().is_ok();
+        let rules = grammar(
+            session.flow.docs_blocked(),
+            edit_only,
+            can_done,
+            session.flow.replace_blocked(),
+        );
         let mut raw = Vec::new();
         let stats = context.generate(cfg, &system, &user, Some(&rules), &mut raw)?;
         let raw = String::from_utf8_lossy(&raw).trim().to_owned();
@@ -507,6 +632,10 @@ pub fn run(
         let result = result.unwrap_or_else(|error| format!("ПОМИЛКА: {error:#}"));
         eprintln!("{}", clip(&result, 800));
         history.push(format!("ТИ: {shown}\nРЕЗУЛЬТАТ:\n{result}"));
+        ensure!(
+            session.flow.unchanged < MAX_UNCHANGED,
+            "модель {MAX_UNCHANGED} рази не змінила файл: потрібна твоя допомога"
+        );
         if session.flow.failed_builds >= MAX_FAILED_BUILDS {
             bail!("{MAX_FAILED_BUILDS} невдалі збірки поспіль: потрібна твоя допомога");
         }
@@ -739,14 +868,78 @@ warning: `ram` (bin \"ram\") generated 2 warnings\n";
 
     #[test]
     fn blocked_docs_leaves_other_tools() {
-        let blocked = grammar(true, false);
+        let blocked = grammar(true, false, true, false);
         let call = blocked.lines().find(|l| l.starts_with("call ::=")).unwrap();
         assert_eq!(
             call,
             "call ::= read | write | replace | check | test | done"
         );
-        assert!(grammar(false, false).contains("| docs |"));
-        assert!(grammar(true, true).contains("call ::= replace\n"));
+        assert!(grammar(false, false, true, false).contains("| docs |"));
+        assert!(grammar(true, true, false, false).contains("call ::= replace\n"));
+        assert!(grammar(false, false, true, false).contains("| done\n"));
+        assert!(!grammar(false, false, false, false).contains("| done"));
+    }
+
+    /// Прогін `wc_cli`: функцію кличуть лише тести, модель 8 кроків не могла це виправити.
+    #[test]
+    fn function_used_only_by_tests_gets_a_fix_hint() {
+        let temp = Temp::new("unused");
+        fs::write(
+            temp.0.join("Cargo.toml"),
+            "[package]\nname = \"u\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n",
+        )
+        .unwrap();
+        let code = "fn split(text: &str) -> Vec<&str> {\n    text.split_whitespace().collect()\n}\n\nfn count(text: &str) -> usize {\n    split(text).len()\n}\n\nfn main() {\n    println!(\"{}\", split(\"a b\").len());\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn counts() {\n        assert_eq!(super::count(\"a b\"), 2);\n    }\n}\n";
+        let mut allow = |_: &str| true;
+        let mut session = Session::new(temp.0.clone(), &mut allow);
+        let write = |content: &str| Call::WriteFile {
+            path: "src/main.rs".into(),
+            content: content.into(),
+        };
+        let call = write(code);
+        let written = session.execute(&call);
+        let report = session.follow_up(&call, written).unwrap();
+        for part in [
+            "ЯК ВИПРАВИТИ",
+            "fn count(text: &str)",
+            r#"`println!("{}", split("a b").len());`"#,
+        ] {
+            assert!(report.contains(part), "{part}: {report}");
+        }
+        assert!(session.flow.take_edit_only());
+        // Лише кінцевий перенос рядка це не зміна.
+        let same = session.execute(&write(code.trim_end())).unwrap_err();
+        assert!(format!("{same}").contains("не змінився"), "{same}");
+        let fix = Call::ReplaceInFile {
+            path: "src/main.rs".into(),
+            old: "split(\"a b\").len()".into(),
+            new: "count(\"a b\")".into(),
+        };
+        let written = session.execute(&fix);
+        let report = session.follow_up(&fix, written).unwrap();
+        assert!(report.contains("cargo test: OK"), "{report}");
+        assert!(session.flow.allow_done().is_ok());
+    }
+
+    /// Прогін `wc_cli2`: чотири однакові `replace_in_file` поспіль.
+    #[test]
+    fn repeated_unchanged_edit_takes_the_tool_away() {
+        let temp = Temp::new("loop");
+        let mut allow = |_: &str| true;
+        let mut session = Session::new(temp.0.clone(), &mut allow);
+        session.execute(&read_a()).unwrap();
+        session.flow.force_edit();
+        let same: Call = serde_json::from_str(
+            r#"{"tool":"replace_in_file","args":{"path":"src/a.rs","old":"a()","new":"a()"}}"#,
+        )
+        .unwrap();
+        assert!(session.execute(&same).is_err());
+        assert!(!session.flow.take_edit_only() && session.flow.replace_blocked());
+        let rules = grammar(false, false, false, true);
+        assert!(rules.contains("| write | docs |"), "{rules}");
+        session.execute(&replace()).unwrap();
+        assert!(!session.flow.replace_blocked());
+        assert_eq!(session.flow.unchanged, 0);
     }
 
     #[test]
@@ -828,6 +1021,14 @@ warning: `ram` (bin \"ram\") generated 2 warnings\n";
         ] {
             assert!(!auto_approves(ask), "{ask}");
         }
+    }
+
+    #[test]
+    fn recognizes_locked_linker_output() {
+        assert!(locked_output(
+            "LINK : fatal error LNK1104: cannot open file 'a.exe'"
+        ));
+        assert!(!locked_output("error[E0425]: cannot find value"));
     }
 
     #[test]

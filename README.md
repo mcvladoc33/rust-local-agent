@@ -49,6 +49,7 @@
     cargo run --release -- build testing_agent\wc
     cargo run --release -- chat
     cargo run --release -- task testing_agent\demo "додай функцію суми з тестом"
+    cargo run --release -- task testing_agent\wc
     cargo run --release -- check шлях/до/проєкту
     cargo run --release -- docs . llama-cpp-2 tokenize
 
@@ -57,7 +58,7 @@
 | `plan <тека> <задача>` | структурований план: файли, підзадачі, крейти, критерії готовності; крейти лише з `cargo search` (пошукові запити йдуть на crates.io), версії з `cargo info`; після `y` зберігає `<тека>/AGENT.md`, інших файлів не змінює |
 | `build <тека>` | за затвердженим `AGENT.md` виконує `cargo init` і `cargo add` (кожна команда після `y`); код ще не пише |
 | `chat` | розмова в терміналі, кожне питання незалежне; `/exit` виходить |
-| `task [--yes] <тека> <завдання>` (або `--file <шлях>` замість тексту) | агент читає, змінює файли, запускає `cargo check/test` у проєкті (до 12 кроків) |
+| `task [--yes] <тека> [завдання]` (або `--file <шлях>`; без обох читається `<тека>/AGENT.md`) | агент читає, змінює файли, запускає `cargo check/test` у проєкті (до 12 кроків) |
 | `check <тека>` | `cargo check --all-targets` з відфільтрованим логом |
 | `docs <тека> <крейт> <назва>` | приклад коду (якщо є) і публічні сигнатури з вихідників тієї версії крейта, що в `Cargo.lock` |
 

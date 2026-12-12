@@ -49,11 +49,11 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Some("task") if args.len() > 2 => {
+        Some("task") if args.len() > 1 => {
             // Завдання читається до моделі: помилка в шляху не повинна чекати завантаження.
-            let task = task_text(&args[2..])?;
-            let engine = llm::Engine::load(&cfg)?;
             let root = Path::new(&args[1]);
+            let task = task_text(root, &args[2..])?;
+            let engine = llm::Engine::load(&cfg)?;
             let mut approve = |question: &str| {
                 if yes && agent::auto_approves(question) {
                     eprintln!("{question} y (--yes)");
@@ -87,17 +87,21 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "використання: rust-local-agent plan <тека> <задача> | build <тека> | chat | task [--yes] <тека> <завдання | --file шлях> | check <тека> | docs <тека> <крейт> <назва>"
+            "використання: rust-local-agent plan <тека> <задача> | build <тека> | chat | task [--yes] <тека> [завдання | --file шлях] | check <тека> | docs <тека> <крейт> <назва>"
         ),
     }
 }
 
+/// Без тексту завданням є `<тека>/AGENT.md`, який зберігає `plan`.
 /// `--file <шлях>` читає завдання з UTF-8 файлу: PowerShell псує лапки в аргументах.
-fn task_text(words: &[String]) -> Result<String> {
+fn task_text(root: &Path, words: &[String]) -> Result<String> {
+    let read = |path: &Path| {
+        std::fs::read_to_string(path)
+            .with_context(|| format!("не вдалося прочитати {}", path.display()))
+    };
     let text = match words {
-        [flag, path] if flag == "--file" => {
-            std::fs::read_to_string(path).with_context(|| format!("не вдалося прочитати {path}"))?
-        }
+        [] => read(&root.join("AGENT.md"))?,
+        [flag, path] if flag == "--file" => read(Path::new(path))?,
         _ => words.join(" "),
     };
     // PowerShell 5 додає BOM.
@@ -153,9 +157,20 @@ mod tests {
         let path = std::env::temp_dir().join(format!("agent-task-{}.txt", std::process::id()));
         std::fs::write(&path, "\u{feff}f(\"a\\n\") == 1\r\n").unwrap();
         let words = ["--file".to_owned(), path.display().to_string()];
-        assert_eq!(task_text(&words).unwrap(), "f(\"a\\n\") == 1");
+        let root = Path::new(".");
+        assert_eq!(task_text(root, &words).unwrap(), "f(\"a\\n\") == 1");
         std::fs::remove_file(&path).unwrap();
-        assert!(task_text(&words).is_err());
-        assert_eq!(task_text(&["a".into(), "b".into()]).unwrap(), "a b");
+        assert!(task_text(root, &words).is_err());
+        assert_eq!(task_text(root, &["a".into(), "b".into()]).unwrap(), "a b");
+    }
+
+    #[test]
+    fn task_defaults_to_project_agent_md() {
+        let dir = std::env::temp_dir().join(format!("agent-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(task_text(&dir, &[]).is_err());
+        std::fs::write(dir.join("AGENT.md"), "# план\n").unwrap();
+        assert_eq!(task_text(&dir, &[]).unwrap(), "# план");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
