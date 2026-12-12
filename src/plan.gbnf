@@ -1,0 +1,12 @@
+root ::= "{" ws "\"files\":" ws files "," ws "\"subtasks\":" ws list "," ws "\"crates\":" ws crates "," ws "\"criteria\":" ws list ws "}"
+files ::= "[" ws file ("," ws file){0,7} ws "]"
+file ::= "{" ws "\"path\":" ws path "," ws "\"purpose\":" ws text ws "}"
+list ::= "[" ws text ("," ws text){0,7} ws "]"
+crates ::= "[" ws (dep ("," ws dep){0,5})? ws "]"
+dep ::= "{" ws "\"name\":" ws name "," ws "\"reason\":" ws text ws "}"
+path ::= "\"" [a-zA-Z0-9_./-]{1,80} "\""
+name ::= "\"" [a-zA-Z] [a-zA-Z0-9_-]{0,63} "\""
+text ::= "\"" char{1,160} "\""
+char ::= [^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" hex hex hex hex)
+hex ::= [0-9a-fA-F]
+ws ::= [ \n]?

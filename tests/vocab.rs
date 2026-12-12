@@ -60,5 +60,67 @@ fn grammar_and_turn_tokens() {
             "{file}"
         );
         assert!(!walk(r#"{"tool":"delete_all","args":{}}"#), "{file}");
+
+        // Граматика плану: перевірка по токенах, як під час генерації.
+        let plan = |text: &str| {
+            let source = rust_local_agent::plan::grammar(&["clap"]);
+            let mut grammar = LlamaSampler::grammar(&model, &source, "root").unwrap();
+            vocab
+                .tokenize(text.as_bytes(), false, false)
+                .into_iter()
+                .all(|token| {
+                    let allowed = token_allowed(&mut grammar, token);
+                    if allowed {
+                        grammar.accept(token);
+                    }
+                    allowed
+                })
+        };
+        let good = r#"{"files":[{"path":"src/main.rs","purpose":"вхід"}],"subtasks":["крок"],"crates":[],"criteria":["тести проходять"]}"#;
+        assert!(plan(good), "{file}");
+        assert!(
+            plan(&good.replace("[]", r#"[{"name":"clap","reason":"аргументи"}]"#)),
+            "{file}"
+        );
+        assert!(!plan(&good.replace(r#"["крок"]"#, "[]")), "{file}");
+        assert!(!plan(&good.replace("src/main.rs", "a b")), "{file}");
+        let nine = [r#""к""#; 9].join(",");
+        assert!(!plan(&good.replace(r#""крок""#, &nine)), "{file}");
+        let other = r#"[{"name":"serde","reason":"a"}]"#;
+        assert!(!plan(&good.replace("[]", other)), "{file}");
+
+        // Без знайдених крейтів список лише порожній; пошуків не більше трьох.
+        let check = |source: &str, text: &str| {
+            let mut grammar = LlamaSampler::grammar(&model, source, "root").unwrap();
+            vocab
+                .tokenize(text.as_bytes(), false, false)
+                .into_iter()
+                .all(|token| {
+                    let allowed = token_allowed(&mut grammar, token);
+                    if allowed {
+                        grammar.accept(token);
+                    }
+                    allowed
+                })
+        };
+        let none = rust_local_agent::plan::grammar(&[]);
+        assert!(check(&none, good), "{file}");
+        assert!(
+            !check(
+                &none,
+                &good.replace("[]", r#"[{"name":"clap","reason":"a"}]"#)
+            ),
+            "{file}"
+        );
+        let queries = rust_local_agent::plan::QUERY_GRAMMAR;
+        assert!(check(queries, r#"{"queries":[]}"#), "{file}");
+        assert!(
+            check(queries, r#"{"queries":["clap","word count"]}"#),
+            "{file}"
+        );
+        assert!(
+            !check(queries, r#"{"queries":["a","b","c","d"]}"#),
+            "{file}"
+        );
     }
 }

@@ -1,11 +1,6 @@
 use anyhow::{Result, bail};
-use rust_local_agent::{agent, config, docs, llm, tools};
+use rust_local_agent::{agent, config, docs, llm, plan, tools};
 use std::{path::Path, time::Duration};
-
-const PLAN_PROMPT: &str = "Ти інженер Rust. Відповідай українською, коротко. \
-Дай дерево файлів, список підзадач і потрібні крейти. Не пиши код. \
-Модулі std не є крейтами: називай крейтами лише зовнішні пакети з crates.io. \
-Наприкінці попроси підтвердження.";
 
 const CHAT_PROMPT: &str = "Ти інженер Rust. Відповідай українською, коротко і лише на поставлене питання. \
 Версії бери тільки з розділу ФАКТИ. Якщо відповіді там немає і ти не впевнений, скажи, що не знаєш. \
@@ -22,16 +17,23 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cfg = config::Config::load(Path::new("config.toml"))?;
     match args.first().map(String::as_str) {
-        Some("plan") if args.len() > 1 => {
+        Some("plan") if args.len() > 2 => {
             let engine = llm::Engine::load(&cfg)?;
-            let stats = engine.session(&cfg)?.generate(
-                &cfg,
-                &with_facts(PLAN_PROMPT)?,
-                &args[1..].join(" "),
-                None,
-                &mut std::io::stdout(),
-            )?;
-            eprintln!("[{stats}]");
+            let root = Path::new(&args[1]);
+            let task = args[2..].join(" ");
+            // Чернетка JSON іде в stderr: на CPU генерація триває довго.
+            let plan = plan::run(&engine, &cfg, &task, &mut std::io::stderr())?;
+            print!("\n{plan}");
+            if plan.lacks_runtime(&task) {
+                println!(
+                    "\nУВАГА: код асинхронний, а рантайму (наприклад, tokio) серед крейтів немає."
+                );
+            }
+            if plan::save(root, &task, &plan, &mut confirm)? {
+                println!("збережено AGENT.md");
+            } else {
+                println!("план не збережено");
+            }
             Ok(())
         }
         Some("task") if args.len() > 2 => {
@@ -63,7 +65,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "використання: rust-local-agent plan <задача> | chat | task <тека> <завдання> | check <тека> | docs <тека> <крейт> <назва>"
+            "використання: rust-local-agent plan <тека> <задача> | chat | task <тека> <завдання> | check <тека> | docs <тека> <крейт> <назва>"
         ),
     }
 }
