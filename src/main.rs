@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use rust_local_agent::{agent, config, docs, llm, plan, tools};
+use rust_local_agent::{agent, build, config, docs, llm, plan, tools};
 use std::{path::Path, time::Duration};
 
 const CHAT_PROMPT: &str = "Ти інженер Rust. Відповідай українською, коротко і лише на поставлене питання. \
@@ -36,6 +36,14 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some("build") if args.len() == 2 => {
+            if build::prepare(Path::new(&args[1]), &mut confirm)? {
+                println!("проєкт і залежності готові");
+            } else {
+                println!("зупинено; повторний build продовжить");
+            }
+            Ok(())
+        }
         Some("task") if args.len() > 2 => {
             let engine = llm::Engine::load(&cfg)?;
             let root = Path::new(&args[1]);
@@ -65,7 +73,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "використання: rust-local-agent plan <тека> <задача> | chat | task <тека> <завдання> | check <тека> | docs <тека> <крейт> <назва>"
+            "використання: rust-local-agent plan <тека> <задача> | build <тека> | chat | task <тека> <завдання> | check <тека> | docs <тека> <крейт> <назва>"
         ),
     }
 }

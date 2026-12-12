@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod build;
 pub mod config;
 pub mod docs;
 pub mod llm;

@@ -46,6 +46,7 @@
 Усі команди запускають з кореня проєкту (там лежить `config.toml`).
 
     cargo run --release -- plan testing_agent\wc "CLI для підрахунку слів"
+    cargo run --release -- build testing_agent\wc
     cargo run --release -- chat
     cargo run --release -- task testing_agent\demo "додай функцію суми з тестом"
     cargo run --release -- check шлях/до/проєкту
@@ -54,6 +55,7 @@
 | Команда | Що робить |
 |---|---|
 | `plan <тека> <задача>` | структурований план: файли, підзадачі, крейти, критерії готовності; крейти лише з `cargo search` (пошукові запити йдуть на crates.io), версії з `cargo info`; після `y` зберігає `<тека>/AGENT.md`, інших файлів не змінює |
+| `build <тека>` | за затвердженим `AGENT.md` виконує `cargo init` і `cargo add` (кожна команда після `y`); код ще не пише |
 | `chat` | розмова в терміналі, кожне питання незалежне; `/exit` виходить |
 | `task <тека> <завдання>` | агент читає, змінює файли, запускає `cargo check/test` у проєкті (до 12 кроків) |
 | `check <тека>` | `cargo check --all-targets` з відфільтрованим логом |
