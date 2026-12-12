@@ -1,6 +1,6 @@
 model = "models/Qwen3.5-4B-UD-Q4_K_XL.gguf"
 # model = "models/gemma-4-E4B-it-UD-Q4_K_XL.gguf"
 threads = 4
-n_ctx = 4096
+n_ctx = 6144
 max_tokens = 1024
 temperature = 0.2

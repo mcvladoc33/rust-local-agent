@@ -1,5 +1,11 @@
 //! Цикл викликів інструментів. Порядок і перевірки контролює цей код, а не модель.
-use crate::{config::Config, docs, llm::Engine, tools};
+use crate::{
+    config::Config,
+    docs,
+    flow::{self, Flow},
+    llm::Engine,
+    tools,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use similar::TextDiff;
@@ -11,7 +17,8 @@ use std::{
 
 pub const GRAMMAR: &str = include_str!("tool_call.gbnf");
 const MAX_STEPS: usize = 12;
-const MAX_FAILED_BUILDS: usize = 3;
+/// `test` запускається після кожного запису, тож 3 спроб на виправлення тесту замало.
+const MAX_FAILED_BUILDS: usize = 5;
 const MAX_RESULT_CHARS: usize = 4000;
 const TIMEOUT: Duration = Duration::from_secs(900);
 
@@ -27,7 +34,7 @@ Tools:
 {"tool":"done","args":{"summary":"short, in Ukrainian"}}
 Rules: read a file before changing it. Never invent external crate methods: look them up with docs.
 replace_in_file: old is 1-3 lines copied exactly from read_file; to rewrite a whole file use write_file. Do not edit Cargo.toml unless the task needs it.
-Write tests for new code. Fix compiler warnings: call an unused function from main. #[allow] is forbidden. After changes run test, only then done."#;
+Write tests for new code; one assert_eq per test on the whole result, e.g. assert_eq!(f(x), (1, 2)). Fix compiler warnings: call an unused function from main. #[allow] is forbidden. test runs automatically after each change; call done when it is OK."#;
 
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(tag = "tool", content = "args", rename_all = "snake_case")]
@@ -76,6 +83,22 @@ pub fn diff(path: &str, old: &str, new: &str) -> String {
         .context_radius(2)
         .header(path, path)
         .to_string()
+}
+
+/// Що `--yes` схвалює без людини: `cargo check/test` і зміни в `.rs`, крім `build.rs`.
+/// Усе інше (`Cargo.toml`, `.cargo/config.toml`) питається, бо перелік дозволеного
+/// надійніший за перелік забороненого.
+pub fn auto_approves(question: &str) -> bool {
+    let last = question.lines().last().unwrap_or_default();
+    if last == "Запустити cargo test?" || last == "Запустити cargo check?" {
+        return true;
+    }
+    last.strip_prefix("Застосувати зміну в ")
+        .and_then(|rest| rest.strip_suffix('?'))
+        .is_some_and(|name| {
+            let name = name.to_lowercase().replace('\\', "/");
+            name.ends_with(".rs") && name.rsplit('/').next() != Some("build.rs")
+        })
 }
 
 /// Замінює фрагмент, лише якщо він трапляється рівно один раз.
@@ -158,14 +181,34 @@ pub fn has_warnings(log: &str) -> bool {
         .any(|l| l.starts_with("warning:") || l.starts_with("warning["))
 }
 
+/// Скільки тестів пройшло за всіма рядками `test result:`.
+fn passed_tests(log: &str) -> usize {
+    log.lines()
+        .filter_map(|l| l.strip_prefix("test result: "))
+        .filter_map(|l| {
+            let before = l.split_once(" passed")?.0;
+            before.rsplit(' ').next()?.parse::<usize>().ok()
+        })
+        .sum()
+}
+
 /// Стан одного завдання.
 pub struct Session<'a> {
     pub root: PathBuf,
     /// Запитує дозвіл користувача.
     pub confirm: &'a mut dyn FnMut(&str) -> bool,
-    /// Чи є зміни, не підтверджені успішним `test`.
-    pub dirty: bool,
-    pub failed_builds: usize,
+    /// Що вже зроблено і що дозволено далі.
+    pub flow: Flow,
+}
+
+impl<'a> Session<'a> {
+    pub fn new(root: PathBuf, confirm: &'a mut dyn FnMut(&str) -> bool) -> Self {
+        Self {
+            root,
+            confirm,
+            flow: Flow::default(),
+        }
+    }
 }
 
 impl Session<'_> {
@@ -173,10 +216,12 @@ impl Session<'_> {
         match call {
             Call::ReadFile { path } => {
                 let text = fs::read_to_string(resolve(&self.root, path)?)?;
+                self.flow.on_read(path);
                 Ok(clip(&text, MAX_RESULT_CHARS))
             }
             Call::WriteFile { path, content } => {
                 let file = resolve(&self.root, path)?;
+                self.flow.allow_change(path, file.exists())?;
                 let old = if file.exists() {
                     fs::read_to_string(&file)?
                 } else {
@@ -191,29 +236,67 @@ impl Session<'_> {
             }
             Call::ReplaceInFile { path, old, new } => {
                 let file = resolve(&self.root, path)?;
+                self.flow.allow_change(path, file.exists())?;
                 let text = fs::read_to_string(&file)?;
                 let changed = replace_once(&text, old, new)?;
                 self.save(path, &file, &text, &changed)
             }
             Call::Docs { krate, query } => {
+                self.flow.begin_docs(krate, query)?;
                 let found = docs::lookup(&self.root, krate, query, 3)?;
                 Ok(clip(&found, MAX_RESULT_CHARS))
             }
             Call::Check {} => self.build(&["check", "--all-targets", "--color=never"]),
             Call::Test {} => self.build(&["test", "--color=never"]),
             Call::Done { summary } => {
-                ensure!(!self.dirty, "є неперевірені зміни: спершу test");
+                self.flow.allow_done()?;
                 Ok(summary.clone())
             }
         }
     }
 
+    /// Після запису `test` запускає код, а не модель: інакше вона витрачає кроки
+    /// на `read_file` і переписування замість перевірки. Дозвіл питається як завжди.
+    pub fn follow_up(&mut self, call: &Call, result: Result<String>) -> Result<String> {
+        let path = match call {
+            Call::WriteFile { path, .. } | Call::ReplaceInFile { path, .. } => path,
+            _ => return result,
+        };
+        let written = result?;
+        if !(path.ends_with(".rs") || path.ends_with("Cargo.toml")) {
+            return Ok(written);
+        }
+        // Файл уже записаний: відмова від запуску не скасовує цього.
+        Ok(match self.execute(&Call::Test {}) {
+            Ok(report) => {
+                let next = if self.flow.allow_done().is_ok() {
+                    "\nЯкщо завдання виконано, виклич done."
+                } else {
+                    ""
+                };
+                format!("{written}\n{report}{next}")
+            }
+            Err(error) => format!("{written}\ntest не запущено: {error:#}"),
+        })
+    }
+
     fn save(&mut self, name: &str, file: &Path, old: &str, new: &str) -> Result<String> {
         let allows = |text: &str| text.matches("[allow(").count();
+        ensure!(
+            new != old,
+            "файл не змінився: новий вміст такий самий. Зміни рядок, що спричинив помилку"
+        );
         ensure!(
             allows(new) <= allows(old),
             "#[allow] заборонено: виправ причину попередження"
         );
+        if name.ends_with(".rs") {
+            let manifest = resolve(&self.root, "Cargo.toml")
+                .ok()
+                .and_then(|path| fs::read_to_string(path).ok());
+            let deps = manifest.map(|m| flow::dependencies(&m)).unwrap_or_default();
+            self.flow.allow_code(old, new, &deps)?;
+        }
         let patch = diff(name, old, new);
         ensure!(
             (self.confirm)(&format!("{patch}\nЗастосувати зміну в {name}?")),
@@ -223,8 +306,18 @@ impl Session<'_> {
             fs::create_dir_all(parent)?;
         }
         fs::write(file, new)?;
-        self.dirty = true;
+        self.flow.on_write(name);
         Ok(format!("записано {name}"))
+    }
+
+    /// Для впалого тесту: його код і нагадування, що хибним може бути очікування.
+    fn assert_hint(&self, log: &str) -> Option<String> {
+        let (file, line) = panic_location(log)?;
+        let source = fs::read_to_string(resolve(&self.root, &file).ok()?).ok()?;
+        let code = function_around(&source, line)?;
+        Some(format!(
+            "\n\nТест у {file}, рядок {line}:\n{code}\nleft це те, що повернув код. Перевір, де помилка: у функції чи в очікуваному значенні тесту. Виправ через replace_in_file."
+        ))
     }
 
     fn build(&mut self, args: &[&str]) -> Result<String> {
@@ -248,28 +341,104 @@ impl Session<'_> {
             }
         }
         let mut report = tools::filter_log(&out.log, 60);
-        if out.success {
-            self.failed_builds = 0;
-            if args[0] == "test" && !warned {
-                self.dirty = false;
-            }
-        } else {
-            self.failed_builds += 1;
-            if report.is_empty() {
-                let lines: Vec<&str> = out.log.lines().collect();
-                report = lines[lines.len().saturating_sub(20)..].join("\n");
-            }
+        // Без `#[test]` cargo каже «ok», і модель звітує про тести, яких немає.
+        let untested = args[0] == "test" && out.success && passed_tests(&out.log) == 0;
+        self.flow
+            .on_build(args[0] == "test", out.success, warned || untested);
+        if !out.success && report.is_empty() {
+            let lines: Vec<&str> = out.log.lines().collect();
+            report = lines[lines.len().saturating_sub(20)..].join("\n");
+        }
+        if untested {
+            report.push_str(
+                "\nНЕМАЄ ЖОДНОГО ТЕСТУ: додай #[cfg(test)] mod tests з функціями #[test]. assert у main не є тестом.",
+            );
         }
         let status = match (out.success, warned) {
             (false, _) => "ПОМИЛКА",
             (true, true) => "Є ПОПЕРЕДЖЕННЯ, виправ їх і повтори test",
+            (true, false) if untested => "НЕ ГОТОВО",
             (true, false) => "OK",
         };
+        if !out.success
+            && let Some(hint) = self.assert_hint(&out.log)
+        {
+            report.push_str(&hint);
+            self.flow.on_failed_assert();
+        }
         Ok(clip(
             &format!("cargo {}: {status}\n{report}", args[0]),
             MAX_RESULT_CHARS,
         ))
     }
+}
+
+/// Файл і номер рядка з `panicked at src\main.rs:30:9:`.
+fn panic_location(log: &str) -> Option<(String, usize)> {
+    let at = log.lines().find_map(|l| l.split_once("panicked at "))?.1;
+    let mut parts = at.split(':');
+    let file = parts.next()?.replace('\\', "/");
+    Some((file, parts.next()?.parse().ok()?))
+}
+
+/// Функція, в якій рядок `line` (від 1), дослівно: з неї модель копіює `old`.
+fn function_around(source: &str, line: usize) -> Option<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let at = line.checked_sub(1).filter(|&i| i < lines.len())?;
+    let start = (0..=at)
+        .rev()
+        .find(|&i| lines[i].trim_start().starts_with("fn "))?;
+    let indent = lines[start].len() - lines[start].trim_start().len();
+    let closing = format!("{}}}", " ".repeat(indent));
+    let end = (at..lines.len()).find(|&i| lines[i] == closing)?;
+    Some(lines[start..=end.min(start + 20)].join("\n"))
+}
+
+/// Граматика кроку: лише точкова правка після assert, без `docs` після повторів.
+fn grammar(docs_blocked: bool, edit_only: bool) -> String {
+    if edit_only {
+        GRAMMAR
+            .lines()
+            .map(|l| {
+                if l.starts_with("call ::=") {
+                    "call ::= replace"
+                } else {
+                    l
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    } else if docs_blocked {
+        GRAMMAR.replace(" docs |", "")
+    } else {
+        GRAMMAR.to_owned()
+    }
+}
+
+/// Додає до завдання приклади крейтів, названих у ньому: інакше модель спершу
+/// пише вигаданий API, а потім копіює власну помилку з історії.
+fn with_examples(session: &mut Session, task: &str) -> String {
+    let manifest = fs::read_to_string(session.root.join("Cargo.toml")).unwrap_or_default();
+    let mut full = task.to_owned();
+    for dep in flow::dependencies(&manifest) {
+        let named = task
+            .split(|c: char| !(c.is_ascii_alphanumeric() || "-_".contains(c)))
+            .any(|word| word == dep.package || word == dep.code);
+        if !named {
+            continue;
+        }
+        match docs::task_example(&session.root, &dep.package, task) {
+            Ok(Some(example)) => {
+                eprintln!("{example}");
+                session.flow.on_docs(&dep.package);
+                full = format!("{full}\n\n{example}");
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("увага, приклад {} не додано: {error:#}", dep.package),
+        }
+    }
+    full
 }
 
 /// Найновіші записи історії, що разом із завданням вміщуються в ліміт.
@@ -297,30 +466,32 @@ pub fn run(
         root.display()
     );
     let system = format!("{SYSTEM}\n\nФАКТИ:\n{}", tools::toolchain_facts()?);
-    let mut session = Session {
-        root: root.to_owned(),
-        confirm,
-        dirty: false,
-        failed_builds: 0,
-    };
+    let mut session = Session::new(root.to_owned(), confirm);
     let mut context = engine.session(cfg)?;
     let mut history = Vec::new();
+    let full_task = with_examples(&mut session, task);
     for step in 1..=MAX_STEPS {
         let limit = cfg.n_ctx as usize - cfg.max_tokens;
-        let user = fit_history(task, &history, |user| {
+        let user = fit_history(&full_task, &history, |user| {
             engine.count_tokens(&system, user) <= limit
         })
         .context("крок не вміщується в контекст: збільш n_ctx")?;
 
-        eprintln!("\n--- крок {step}/{MAX_STEPS} ---");
+        eprintln!(
+            "\n--- крок {step}/{MAX_STEPS}: {} ---",
+            session.flow.phase().label()
+        );
+        let edit_only = session.flow.take_edit_only();
+        let rules = grammar(session.flow.docs_blocked(), edit_only);
         let mut raw = Vec::new();
-        let stats = context.generate(cfg, &system, &user, Some(GRAMMAR), &mut raw)?;
+        let stats = context.generate(cfg, &system, &user, Some(&rules), &mut raw)?;
         let raw = String::from_utf8_lossy(&raw).trim().to_owned();
         eprintln!("{}\n[{stats}]", clip(&raw, 300));
 
         let (shown, result) = match serde_json::from_str::<Call>(&raw) {
             Ok(call) => {
                 let result = session.execute(&call);
+                let result = session.follow_up(&call, result);
                 if let (Call::Done { .. }, Ok(summary)) = (&call, &result) {
                     return Ok(summary.clone());
                 }
@@ -336,7 +507,7 @@ pub fn run(
         let result = result.unwrap_or_else(|error| format!("ПОМИЛКА: {error:#}"));
         eprintln!("{}", clip(&result, 800));
         history.push(format!("ТИ: {shown}\nРЕЗУЛЬТАТ:\n{result}"));
-        if session.failed_builds >= MAX_FAILED_BUILDS {
+        if session.flow.failed_builds >= MAX_FAILED_BUILDS {
             bail!("{MAX_FAILED_BUILDS} невдалі збірки поспіль: потрібна твоя допомога");
         }
     }
@@ -379,31 +550,94 @@ mod tests {
         assert!(serde_json::from_str::<Call>(r#"{"tool":"rm","args":{}}"#).is_err());
     }
 
+    fn read_a() -> Call {
+        Call::ReadFile {
+            path: "src/a.rs".into(),
+        }
+    }
+
     #[test]
     fn edit_requires_confirmation() {
         let temp = Temp::new("deny");
         let mut deny = |_: &str| false;
-        let mut session = Session {
-            root: temp.0.clone(),
-            confirm: &mut deny,
-            dirty: false,
-            failed_builds: 0,
-        };
-        assert!(session.execute(&replace()).is_err());
+        let mut session = Session::new(temp.0.clone(), &mut deny);
+        session.execute(&read_a()).unwrap();
+        let error = session.execute(&replace()).unwrap_err();
+        assert!(format!("{error}").contains("відхилив"), "{error}");
         let text = fs::read_to_string(temp.0.join("src/a.rs")).unwrap();
         assert_eq!(text, "fn a() {}\n");
+    }
+
+    #[test]
+    fn change_needs_read_first_and_asks_nothing_before() {
+        let temp = Temp::new("unread");
+        let mut asked = false;
+        let mut allow = |_: &str| {
+            asked = true;
+            true
+        };
+        let mut session = Session::new(temp.0.clone(), &mut allow);
+        let error = session.execute(&replace()).unwrap_err();
+        assert!(format!("{error}").contains("read_file"), "{error}");
+        let overwrite = Call::WriteFile {
+            path: "src/a.rs".into(),
+            content: "x".into(),
+        };
+        assert!(session.execute(&overwrite).is_err());
+        // Новий файл читати не треба.
+        let fresh = Call::WriteFile {
+            path: "src/new.rs".into(),
+            content: "fn n() {}\n".into(),
+        };
+        session.execute(&fresh).unwrap();
+        drop(session);
+        assert_eq!(
+            fs::read_to_string(temp.0.join("src/a.rs")).unwrap(),
+            "fn a() {}\n"
+        );
+        assert!(asked, "запит користувачу лише для нового файлу");
+    }
+
+    #[test]
+    fn external_crate_code_needs_docs_first() {
+        let temp = Temp::new("docs");
+        fs::write(
+            temp.0.join("Cargo.toml"),
+            "[package]\nname = \"d\"\nversion = \"0.1.0\"\n[dependencies]\nwait-timeout = \"0.2\"\n",
+        )
+        .unwrap();
+        let mut asked = false;
+        let mut allow = |_: &str| {
+            asked = true;
+            true
+        };
+        let mut session = Session::new(temp.0.clone(), &mut allow);
+        let write = |content: &str| Call::WriteFile {
+            path: "src/b.rs".into(),
+            content: content.into(),
+        };
+        let code = "use wait_timeout::ChildExt;\n";
+        let error = session.execute(&write(code)).unwrap_err();
+        assert!(format!("{error}").contains("docs"), "{error}");
+        assert!(!temp.0.join("src/b.rs").exists());
+        // Код без зовнішніх крейтів не блокується.
+        session.execute(&write("use std::fmt;\n")).unwrap();
+        session.flow.on_docs("wait-timeout");
+        let again = Call::WriteFile {
+            path: "src/c.rs".into(),
+            content: code.into(),
+        };
+        session.execute(&again).unwrap();
+        drop(session);
+        assert!(asked);
     }
 
     #[test]
     fn done_is_blocked_until_tested() {
         let temp = Temp::new("dirty");
         let mut allow = |_: &str| true;
-        let mut session = Session {
-            root: temp.0.clone(),
-            confirm: &mut allow,
-            dirty: false,
-            failed_builds: 0,
-        };
+        let mut session = Session::new(temp.0.clone(), &mut allow);
+        session.execute(&read_a()).unwrap();
         session.execute(&replace()).unwrap();
         let done = Call::Done {
             summary: "ok".into(),
@@ -462,14 +696,14 @@ warning: `ram` (bin \"ram\") generated 2 warnings\n";
         .unwrap();
         fs::write(temp.0.join("src/main.rs"), "fn unused() {}\nfn main() {}\n").unwrap();
         let mut allow = |_: &str| true;
-        let mut session = Session {
-            root: temp.0.clone(),
-            confirm: &mut allow,
-            dirty: true,
-            failed_builds: 0,
+        let mut session = Session::new(temp.0.clone(), &mut allow);
+        let read = Call::ReadFile {
+            path: "src/main.rs".into(),
         };
+        session.execute(&read).unwrap();
+        session.flow.on_write("src/main.rs");
         let report = session.execute(&Call::Test {}).unwrap();
-        assert!(report.contains("ПОПЕРЕДЖЕННЯ") && session.dirty);
+        assert!(report.contains("ПОПЕРЕДЖЕННЯ") && session.flow.dirty());
         let silence = Call::WriteFile {
             path: "src/main.rs".into(),
             content: "#![allow(dead_code)]\nfn main() {}\n".into(),
@@ -501,6 +735,106 @@ warning: `ram` (bin \"ram\") generated 2 warnings\n";
         assert!(resolve(&temp.0, "out/passwd").is_err());
         assert!(resolve(&temp.0, "broken").is_err());
         assert!(resolve(&temp.0, "src/new/file.rs").is_ok());
+    }
+
+    #[test]
+    fn blocked_docs_leaves_other_tools() {
+        let blocked = grammar(true, false);
+        let call = blocked.lines().find(|l| l.starts_with("call ::=")).unwrap();
+        assert_eq!(
+            call,
+            "call ::= read | write | replace | check | test | done"
+        );
+        assert!(grammar(false, false).contains("| docs |"));
+        assert!(grammar(true, true).contains("call ::= replace\n"));
+    }
+
+    #[test]
+    fn finds_failed_test_code() {
+        let log = "thread 'x' (1) panicked at src\\main.rs:4:9:\nassertion failed";
+        assert_eq!(panic_location(log), Some(("src/main.rs".into(), 4)));
+        let source = "mod t {\n    #[test]\n    fn a() {\n        assert!(false);\n    }\n\n    fn b() {}\n}\n";
+        assert_eq!(
+            function_around(source, 4).unwrap(),
+            "    fn a() {\n        assert!(false);\n    }"
+        );
+        assert!(function_around(source, 99).is_none());
+    }
+
+    #[test]
+    fn unchanged_write_is_rejected() {
+        let temp = Temp::new("same");
+        let mut allow = |_: &str| true;
+        let mut session = Session::new(temp.0.clone(), &mut allow);
+        session.execute(&read_a()).unwrap();
+        let same = Call::WriteFile {
+            path: "src/a.rs".into(),
+            content: "fn a() {}\n".into(),
+        };
+        let error = session.execute(&same).unwrap_err();
+        assert!(format!("{error}").contains("не змінився"), "{error}");
+    }
+
+    #[test]
+    fn write_runs_test_and_makes_done_possible() {
+        let temp = Temp::new("follow");
+        fs::write(
+            temp.0.join("Cargo.toml"),
+            "[package]\nname = \"f\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n",
+        )
+        .unwrap();
+        let mut allow = |_: &str| true;
+        let mut session = Session::new(temp.0.clone(), &mut allow);
+        let bare = Call::WriteFile {
+            path: "src/main.rs".into(),
+            content: "fn main() {}\n".into(),
+        };
+        let written = session.execute(&bare);
+        let report = session.follow_up(&bare, written).unwrap();
+        assert!(report.contains("НЕМАЄ ЖОДНОГО ТЕСТУ"), "{report}");
+        assert!(session.flow.allow_done().is_err());
+        let call = Call::WriteFile {
+            path: "src/main.rs".into(),
+            content: "fn main() {}\n#[test]\nfn t() {}\n".into(),
+        };
+        let written = session.execute(&call);
+        let report = session.follow_up(&call, written).unwrap();
+        assert!(
+            report.contains("cargo test: OK") && report.contains("done"),
+            "{report}"
+        );
+        assert!(session.flow.allow_done().is_ok());
+        // Невдалий запис і читання нічого не запускають.
+        let failed = session.follow_up(&call, Err(anyhow::anyhow!("x")));
+        assert!(failed.is_err());
+        let read = session.follow_up(&read_a(), Ok("text".into())).unwrap();
+        assert_eq!(read, "text");
+    }
+
+    #[test]
+    fn yes_covers_only_code_and_tests() {
+        for ok in [
+            "Запустити cargo test?",
+            "-a\n+b\nЗастосувати зміну в src/main.rs?",
+        ] {
+            assert!(auto_approves(ok), "{ok}");
+        }
+        for ask in [
+            "Застосувати зміну в Cargo.toml?",
+            "Застосувати зміну в ./Build.rs?",
+            "Застосувати зміну в .cargo/config.toml?",
+            "Запустити cargo add x у d?",
+            "Застосувати зміну в src/main.rs?\nЗастосувати зміну в Cargo.toml?",
+        ] {
+            assert!(!auto_approves(ask), "{ask}");
+        }
+    }
+
+    #[test]
+    fn counts_passed_tests() {
+        let log = "test result: ok. 2 passed; 0 failed\nx\ntest result: ok. 3 passed; 0 failed";
+        assert_eq!(passed_tests(log), 5);
+        assert_eq!(passed_tests("test result: ok. 0 passed; 0 failed"), 0);
     }
 
     #[test]

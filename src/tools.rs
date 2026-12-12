@@ -25,12 +25,14 @@ pub fn filter_log(log: &str, max_lines: usize) -> String {
     let mut keep = false;
     let mut lines = Vec::new();
     for line in log.lines() {
-        if line.starts_with("error") || line.starts_with("warning") {
+        // Після `panicked at` ідуть `left` і `right`: без них тест не виправити.
+        if line.starts_with("error") || line.starts_with("warning") || line.contains("panicked at")
+        {
             keep = true;
         } else if line.trim().is_empty() {
             keep = false;
         }
-        if keep || line.starts_with("test result") || line.contains("panicked at") {
+        if keep || line.starts_with("test result") {
             lines.push(line);
         }
     }
@@ -124,6 +126,14 @@ mod tests {
             "error[E0599]: no method\n --> src/main.rs:1"
         );
         assert_eq!(filter_log(log, 1), "error[E0599]: no method");
+    }
+
+    #[test]
+    fn keeps_assert_values() {
+        let log = "thread 't' panicked at src/main.rs:1:1:\nassertion failed\n  left: 2\n right: 1\n\nnoise";
+        let shown = filter_log(log, 10);
+        assert!(shown.contains("left: 2") && shown.contains("right: 1"));
+        assert!(!shown.contains("noise"));
     }
 
     #[test]

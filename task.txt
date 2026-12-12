@@ -1,0 +1,1 @@
+﻿додай fn diff_lines(a: &str, b: &str) -> (usize, usize) через крейт similar: кількість доданих і видалених рядків; diff_lines("a\nb\nc\n", "a\nb\n") == (0, 1); 2 тести в mod tests

@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rust_local_agent::{agent, build, config, docs, llm, plan, tools};
 use std::{path::Path, time::Duration};
 
@@ -14,7 +14,12 @@ fn with_facts(prompt: &str) -> Result<String> {
 }
 
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `--yes` діє лише для `task` і лише одразу після нього, щоб не сплутати з текстом завдання.
+    let yes = args.len() > 1 && args[0] == "task" && args[1] == "--yes";
+    if yes {
+        args.remove(1);
+    }
     let cfg = config::Config::load(Path::new("config.toml"))?;
     match args.first().map(String::as_str) {
         Some("plan") if args.len() > 2 => {
@@ -45,9 +50,18 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("task") if args.len() > 2 => {
+            // Завдання читається до моделі: помилка в шляху не повинна чекати завантаження.
+            let task = task_text(&args[2..])?;
             let engine = llm::Engine::load(&cfg)?;
             let root = Path::new(&args[1]);
-            let summary = agent::run(&engine, &cfg, root, &args[2..].join(" "), &mut confirm)?;
+            let mut approve = |question: &str| {
+                if yes && agent::auto_approves(question) {
+                    eprintln!("{question} y (--yes)");
+                    return true;
+                }
+                confirm(question)
+            };
+            let summary = agent::run(&engine, &cfg, root, &task, &mut approve)?;
             println!("\nГотово: {summary}");
             Ok(())
         }
@@ -73,9 +87,25 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "використання: rust-local-agent plan <тека> <задача> | build <тека> | chat | task <тека> <завдання> | check <тека> | docs <тека> <крейт> <назва>"
+            "використання: rust-local-agent plan <тека> <задача> | build <тека> | chat | task [--yes] <тека> <завдання | --file шлях> | check <тека> | docs <тека> <крейт> <назва>"
         ),
     }
+}
+
+/// `--file <шлях>` читає завдання з UTF-8 файлу: PowerShell псує лапки в аргументах.
+fn task_text(words: &[String]) -> Result<String> {
+    let text = match words {
+        [flag, path] if flag == "--file" => {
+            std::fs::read_to_string(path).with_context(|| format!("не вдалося прочитати {path}"))?
+        }
+        _ => words.join(" "),
+    };
+    // PowerShell 5 додає BOM.
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if text.is_empty() {
+        bail!("порожнє завдання");
+    }
+    Ok(text.to_owned())
 }
 
 /// Кожен запит незалежний: історії розмови поки немає.
@@ -112,4 +142,20 @@ fn confirm(question: &str) -> bool {
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer).is_ok()
         && matches!(answer.trim(), "y" | "Y" | "т" | "Т")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_from_file_keeps_quotes() {
+        let path = std::env::temp_dir().join(format!("agent-task-{}.txt", std::process::id()));
+        std::fs::write(&path, "\u{feff}f(\"a\\n\") == 1\r\n").unwrap();
+        let words = ["--file".to_owned(), path.display().to_string()];
+        assert_eq!(task_text(&words).unwrap(), "f(\"a\\n\") == 1");
+        std::fs::remove_file(&path).unwrap();
+        assert!(task_text(&words).is_err());
+        assert_eq!(task_text(&["a".into(), "b".into()]).unwrap(), "a b");
+    }
 }

@@ -2,6 +2,7 @@ pub mod agent;
 pub mod build;
 pub mod config;
 pub mod docs;
+pub mod flow;
 pub mod llm;
 pub mod plan;
 pub mod registry;
