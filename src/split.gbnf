@@ -1,0 +1,7 @@
+root ::= "{" ws "\"steps\":" ws steps ws "}"
+steps ::= "[" ws step ("," ws step){1,2} ws "]"
+step ::= "{" ws "\"goal\":" ws long "," ws "\"test\":" ws long ws "}"
+long ::= "\"" char{1,240} "\""
+char ::= [^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" hex hex hex hex)
+hex ::= [0-9a-fA-F]
+ws ::= [ \n]?

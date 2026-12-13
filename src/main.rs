@@ -1,5 +1,5 @@
-use anyhow::{Context, Result, bail};
-use rust_local_agent::{agent, build, config, docs, llm, plan, tools};
+use anyhow::{Context, Result, bail, ensure};
+use rust_local_agent::{agent, build, config, design, docs, llm, plan, tools};
 use std::{path::Path, time::Duration};
 
 const CHAT_PROMPT: &str = "Ти інженер Rust. Відповідай українською, коротко і лише на поставлене питання. \
@@ -15,11 +15,7 @@ fn with_facts(prompt: &str) -> Result<String> {
 
 fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    // `--yes` діє лише для `task` і лише одразу після нього, щоб не сплутати з текстом завдання.
-    let yes = args.len() > 1 && args[0] == "task" && args[1] == "--yes";
-    if yes {
-        args.remove(1);
-    }
+    let (yes, run_args) = task_flags(&mut args)?;
     let cfg = config::Config::load(Path::new("config.toml"))?;
     match args.first().map(String::as_str) {
         Some("plan") if args.len() > 2 => {
@@ -49,6 +45,15 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some("design") if args.len() == 2 => {
+            let engine = llm::Engine::load(&cfg)?;
+            if design::run(&engine, &cfg, Path::new(&args[1]), &mut confirm)? {
+                println!("кроки записано в AGENT.md");
+            } else {
+                println!("кроки не записано");
+            }
+            Ok(())
+        }
         Some("task") if args.len() > 1 => {
             // Завдання читається до моделі: помилка в шляху не повинна чекати завантаження.
             let root = Path::new(&args[1]);
@@ -61,7 +66,7 @@ fn main() -> Result<()> {
                 }
                 confirm(question)
             };
-            let summary = agent::run(&engine, &cfg, root, &task, &mut approve)?;
+            let summary = agent::run(&engine, &cfg, root, &task, &mut approve, &run_args)?;
             println!("\nГотово: {summary}");
             Ok(())
         }
@@ -87,9 +92,27 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "використання: rust-local-agent plan <тека> <задача> | build <тека> | chat | task [--yes] <тека> [завдання | --file шлях] | check <тека> | docs <тека> <крейт> <назва>"
+            "використання: rust-local-agent plan <тека> <задача> | build <тека> | design <тека> | chat | task [--yes] [--run <аргумент>]... <тека> [завдання | --file шлях] | check <тека> | docs <тека> <крейт> <назва>"
         ),
     }
+}
+
+/// `--yes` і `--run X` діють лише для `task` і лише перед текою, щоб не сплутати
+/// з текстом завдання. Кожен `--run` додає один аргумент програмі після `done`.
+fn task_flags(args: &mut Vec<String>) -> Result<(bool, Vec<String>)> {
+    let (mut yes, mut run_args) = (false, Vec::new());
+    while args.len() > 1 && args[0] == "task" {
+        match args[1].as_str() {
+            "--yes" => yes = true,
+            "--run" => {
+                ensure!(args.len() > 2, "після --run потрібен аргумент");
+                run_args.push(args.remove(2));
+            }
+            _ => break,
+        }
+        args.remove(1);
+    }
+    Ok((yes, run_args))
 }
 
 /// Без тексту завданням є `<тека>/AGENT.md`, який зберігає `plan`.
@@ -162,6 +185,17 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(task_text(root, &words).is_err());
         assert_eq!(task_text(root, &["a".into(), "b".into()]).unwrap(), "a b");
+    }
+
+    #[test]
+    fn task_flags_stop_at_project_dir() {
+        let words = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let mut args = words("task --run a --yes --run --b dir --yes");
+        assert_eq!(task_flags(&mut args).unwrap(), (true, words("a --b")));
+        assert_eq!(args, words("task dir --yes"));
+        assert!(task_flags(&mut words("task --run")).is_err());
+        let mut other = words("chat --yes");
+        assert_eq!(task_flags(&mut other).unwrap(), (false, Vec::new()));
     }
 
     #[test]

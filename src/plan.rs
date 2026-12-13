@@ -8,15 +8,16 @@ const GRAMMAR: &str = include_str!("plan.gbnf");
 pub const QUERY_GRAMMAR: &str = include_str!("queries.gbnf");
 
 const QUERY_SYSTEM: &str = r#"You choose crates.io searches for a Rust task. Reply with ONE JSON object: {"queries":["name"]}
-Up to 3 searches in English: preferably the name of a crate you believe fits, else 1-2 keywords. Use [] if std is enough."#;
+Up to 3 searches in English: preferably the name of a crate you believe fits, else 1-2 keywords. Use [] if std is enough (1-3 command-line arguments via std::env::args, simple math, reading files)."#;
 
 /// Цей критерій додає код, щоб він не залежав від моделі.
 const TEST_CRITERION: &str = "cargo test проходить без попереджень";
 
 /// Англійською, як і `SYSTEM` агента: так менше токенів.
 pub const SYSTEM: &str = r#"You are a Rust engineer planning a task. Do not write code. Reply with ONE JSON object, text values short and in Ukrainian:
-{"files":[{"path":"src/main.rs","purpose":"..."}],"subtasks":["..."],"crates":[{"name":"...","reason":"..."}],"criteria":["..."]}
-files: files to create or change. subtasks: small steps in order. crates: only names from the CRATES list that are really needed, [] if std is enough; async code also needs a runtime crate. criteria: checkable conditions that mean the task is done."#;
+{"files":[{"path":"src/main.rs","purpose":"..."}],"steps":[{"goal":"...","test":"..."}],"crates":[{"name":"...","reason":"..."}],"criteria":["..."]}
+files: files to create or change. steps: 2-4 steps done one after another; each adds ONE small function or ONE new behaviour on top of the previous one and is checked by its own unit test. goal: the function signature and what must work, not which library calls to use. test: an input and the exact expected result. Start with the smallest helper that needs no later step. No separate step for main, tests or dependencies. crates: only names from the CRATES list that are really needed, [] if std is enough; async code also needs a runtime crate. criteria: checkable conditions that mean the task is done.
+A small task is ONE file src/main.rs with its tests inside (#[cfg(test)] mod tests); never plan files in tests/. Do not plan Cargo.toml or dependency steps: tools create the project."#;
 
 /// Постачаються з компілятором, тож залежностями не є.
 const BUILTIN: [&str; 4] = ["std", "core", "alloc", "proc_macro"];
@@ -38,11 +39,19 @@ pub struct Dependency {
     pub version: String,
 }
 
+/// Крок BUILD: що має запрацювати і яким тестом це видно.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanStep {
+    pub goal: String,
+    pub test: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
     pub files: Vec<PlanFile>,
-    pub subtasks: Vec<String>,
+    pub steps: Vec<PlanStep>,
     pub crates: Vec<Dependency>,
     /// Критерії готовності.
     pub criteria: Vec<String>,
@@ -195,12 +204,42 @@ impl<W: Write> Write for Tee<'_, W> {
     }
 }
 
+/// Окремий крок для `main` модель планує всупереч промпту, а `main` пишеться вже на
+/// першому кроці: такий крок нічого не змінює й не закривається. Вимога переходить у попередній.
+fn merge_main_steps(steps: &mut Vec<PlanStep>) {
+    let about_main = |goal: &str| {
+        goal.replace("main.rs", "")
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| word == "main")
+    };
+    let mut kept: Vec<PlanStep> = Vec::new();
+    for step in steps.drain(..) {
+        match kept.last_mut() {
+            Some(previous) if about_main(&step.goal) => {
+                previous.goal = format!("{} Також: {}", previous.goal, step.goal);
+            }
+            _ => kept.push(step),
+        }
+    }
+    *steps = kept;
+}
+
 impl Plan {
     /// Розбирає відповідь моделі; крейти мають бути зі списку `found`.
     pub fn parse(text: &str, found: &[&str]) -> Result<Self> {
         let mut plan: Self = serde_json::from_str(text.trim())
             .context("план неповний або хибний (можливо, перевищено max_tokens)")?;
 
+        // Бінарний крейт не імпортується з tests/: тести лишаються в самому файлі.
+        let place = |f: &PlanFile| {
+            f.path
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_owned()
+        };
+        if !plan.files.iter().any(|f| place(f) == "src/lib.rs") {
+            plan.files.retain(|f| !place(f).starts_with("tests/"));
+        }
         ensure!(!plan.files.is_empty(), "у плані немає файлів");
         let mut paths = HashSet::new();
         for file in &plan.files {
@@ -214,7 +253,12 @@ impl Plan {
                 file.path
             );
         }
-        ensure!(filled(&plan.subtasks), "у плані немає підзадач");
+        let complete = |s: &PlanStep| !s.goal.trim().is_empty() && !s.test.trim().is_empty();
+        ensure!(
+            !plan.steps.is_empty() && plan.steps.iter().all(complete),
+            "у плані немає кроків із тестами"
+        );
+        merge_main_steps(&mut plan.steps);
         ensure!(filled(&plan.criteria), "у плані немає критеріїв готовності");
 
         // `-` і `_` у назвах крейтів cargo вважає однаковими.
@@ -253,9 +297,11 @@ impl Plan {
         for item in &self.criteria {
             text += &format!("- {}\n", line(item));
         }
-        text += "\n## Підзадачі\n";
-        for (i, item) in self.subtasks.iter().enumerate() {
-            text += &format!("- [ ] {}. {}\n", i + 1, line(item));
+        // Цей розділ `task` виконує по одному пункту; `[x]` ставить людина.
+        text += "\n## Кроки\n";
+        for (i, step) in self.steps.iter().enumerate() {
+            let (goal, test) = (line(&step.goal), line(&step.test));
+            text += &format!("{}. [ ] {goal} Тест: {test}\n", i + 1);
         }
         text
     }
@@ -277,9 +323,9 @@ impl fmt::Display for Plan {
         for file in &self.files {
             writeln!(f, "  {}: {}", file.path, file.purpose)?;
         }
-        writeln!(f, "\nПідзадачі:")?;
-        for (i, task) in self.subtasks.iter().enumerate() {
-            writeln!(f, "  {}. {task}", i + 1)?;
+        writeln!(f, "\nКроки:")?;
+        for (i, step) in self.steps.iter().enumerate() {
+            writeln!(f, "  {}. {} Тест: {}", i + 1, step.goal, step.test)?;
         }
         if self.crates.is_empty() {
             writeln!(f, "\nКрейти: зовнішні не потрібні")?;
@@ -301,9 +347,16 @@ impl fmt::Display for Plan {
 mod tests {
     use super::*;
 
-    fn json(files: &str, subtasks: &str, crates: &str, criteria: &str) -> String {
+    /// `goals`: рядки JSON через кому; кожен стає кроком із тестом `t`.
+    fn json(files: &str, goals: &str, crates: &str, criteria: &str) -> String {
+        let goals: Vec<String> = serde_json::from_str(&format!("[{goals}]")).unwrap();
+        let steps: Vec<String> = goals
+            .iter()
+            .map(|goal| serde_json::json!({"goal": goal, "test": "t"}).to_string())
+            .collect();
+        let steps = steps.join(",");
         format!(
-            r#"{{"files":[{files}],"subtasks":[{subtasks}],"crates":[{crates}],"criteria":[{criteria}]}}"#
+            r#"{{"files":[{files}],"steps":[{steps}],"crates":[{crates}],"criteria":[{criteria}]}}"#
         )
     }
 
@@ -361,6 +414,30 @@ mod tests {
     }
 
     #[test]
+    fn integration_tests_dropped_for_binary_crate() {
+        let tests = r#"{"path":"tests/sum_test.rs","purpose":"тест"}"#;
+        let both = format!("{FILE},{tests}");
+        let plan = Plan::parse(&json(&both, r#""a""#, "", r#""b""#), &[]).unwrap();
+        assert_eq!(plan.files.len(), 1);
+        let lib = r#"{"path":"src/lib.rs","purpose":"бібліотека"}"#;
+        let with_lib = format!("{lib},{tests}");
+        let plan = Plan::parse(&json(&with_lib, r#""a""#, "", r#""b""#), &[]).unwrap();
+        assert_eq!(plan.files.len(), 2);
+        assert!(Plan::parse(&json(tests, r#""a""#, "", r#""b""#), &[]).is_err());
+    }
+
+    #[test]
+    fn main_step_joins_the_previous_one() {
+        let goals = r#""fn a() у src/main.rs","У main надрукувати меню""#;
+        let plan = Plan::parse(&json(FILE, goals, "", r#""b""#), &[]).unwrap();
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(
+            plan.steps[0].goal,
+            "fn a() у src/main.rs Також: У main надрукувати меню"
+        );
+    }
+
+    #[test]
     fn rejects_crate_that_search_did_not_return() {
         let dep = r#"{"name":"made-up","reason":"a"}"#;
         let text = json(FILE, r#""a""#, dep, r#""b""#);
@@ -393,7 +470,7 @@ mod tests {
 
         assert!(save(&dir, "t", &sample("перший"), &mut |_| true).unwrap());
         let saved = fs::read_to_string(&file).unwrap();
-        assert!(saved.contains("- [ ] 1. перший"), "{saved}");
+        assert!(saved.contains("1. [ ] перший Тест: t"), "{saved}");
         // PLAN пише лише цей файл, навіть коли в плані названо інші.
         let names: Vec<_> = fs::read_dir(&dir)
             .unwrap()
@@ -407,7 +484,7 @@ mod tests {
             false
         };
         assert!(!save(&dir, "t", &sample("другий"), &mut deny).unwrap());
-        assert!(asked.contains("-- [ ] 1. перший") && asked.contains("+- [ ] 1. другий"));
+        assert!(asked.contains("-1. [ ] перший") && asked.contains("+1. [ ] другий"));
         assert_eq!(fs::read_to_string(&file).unwrap(), saved);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -415,7 +492,7 @@ mod tests {
     #[test]
     fn model_text_cannot_add_lines() {
         let text = sample("a\n- [x] 9. b").markdown("t\n## x");
-        assert!(text.contains("- [ ] 1. a - [x] 9. b\n"), "{text}");
+        assert!(text.contains("1. [ ] a - [x] 9. b Тест: t\n"), "{text}");
         assert!(text.contains("\nt ## x\n"));
     }
 
@@ -452,6 +529,13 @@ mod tests {
     fn tool_call_is_not_a_plan() {
         let call = r#"{"tool":"write_file","args":{"path":"src/main.rs","content":"x"}}"#;
         assert!(Plan::parse(call, &[]).is_err());
+    }
+
+    #[test]
+    fn task_reads_the_steps_that_plan_writes() {
+        let text = sample("перший").markdown("t");
+        let (_, steps) = agent::split_steps(&text);
+        assert_eq!(steps, [(false, "перший Тест: t".to_owned())]);
     }
 
     #[test]

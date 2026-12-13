@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     fn reads_what_plan_writes() {
-        let json = r#"{"files":[{"path":"src/main.rs","purpose":"p"}],"subtasks":["s"],"crates":[{"name":"serde_json","reason":"a: b"}],"criteria":["c"]}"#;
+        let json = r#"{"files":[{"path":"src/main.rs","purpose":"p"}],"steps":[{"goal":"s","test":"t"}],"crates":[{"name":"serde_json","reason":"a: b"}],"criteria":["c"]}"#;
         let mut plan = Plan::parse(json, &["serde_json"]).unwrap();
         plan.crates[0].version = "1.0.1".into();
         let crates = read_crates(&plan.markdown("## Крейти\n- evil 1")).unwrap();

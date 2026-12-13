@@ -1,6 +1,8 @@
 pub mod agent;
+pub mod api;
 pub mod build;
 pub mod config;
+pub mod design;
 pub mod docs;
 pub mod flow;
 pub mod llm;

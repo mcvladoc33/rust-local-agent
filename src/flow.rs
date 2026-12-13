@@ -100,6 +100,8 @@ pub struct Flow {
     /// Запити `docs`, що вже були: точний повтор нічого нового не дасть.
     asked: HashSet<(String, String)>,
     pub failed_builds: usize,
+    /// Перші помилки, що вже траплялись: нова означає поступ.
+    seen_errors: HashSet<String>,
     /// Модель повторює `docs`: прибрати його з вибору, доки не зміниться код.
     docs_blocked: bool,
     /// Скільки наступних кроків дозволено лише `replace_in_file`.
@@ -108,6 +110,14 @@ pub struct Flow {
     replace_blocked: bool,
     /// Записи без змін після останнього справжнього запису.
     pub unchanged: usize,
+    /// Файли, прочитані після останнього запису: повторне читання нічого не дасть.
+    fresh_reads: HashSet<String>,
+    /// Модель повторила `read_file`: прибрати його з вибору до наступного запису.
+    read_blocked: bool,
+    /// Програма після `done` не запустилась: потрібен запис, а не повторний `done`.
+    run_failed: bool,
+    /// Скільки разів програма не запустилась за завдання.
+    pub failed_runs: usize,
 }
 
 impl Default for Flow {
@@ -118,10 +128,15 @@ impl Default for Flow {
             consulted: HashSet::new(),
             asked: HashSet::new(),
             failed_builds: 0,
+            seen_errors: HashSet::new(),
             docs_blocked: false,
             edit_only: 0,
             replace_blocked: false,
             unchanged: 0,
+            fresh_reads: HashSet::new(),
+            read_blocked: false,
+            run_failed: false,
+            failed_runs: 0,
         }
     }
 }
@@ -161,6 +176,9 @@ impl Flow {
 
     /// `done` лише після чистого `test`; причина відмови залежить від стану.
     pub fn allow_done(&self) -> Result<()> {
+        if self.run_failed {
+            bail!("програма не запустилась: виправ код (write_file або replace_in_file)");
+        }
         match self.phase {
             Phase::Ready => Ok(()),
             Phase::Explore => bail!("test ще не проходив: спершу зміни (якщо треба) і test"),
@@ -223,8 +241,50 @@ impl Flow {
         limited
     }
 
-    pub fn on_read(&mut self, path: &str) {
-        self.known.insert(key(path));
+    /// `true`, якщо файл уже читали й після того не записували.
+    pub fn on_read(&mut self, path: &str) -> bool {
+        let key = key(path);
+        self.known.insert(key.clone());
+        let repeat = !self.fresh_reads.insert(key);
+        if repeat {
+            self.read_blocked = true;
+        }
+        repeat
+    }
+
+    pub fn knows(&self, path: &str) -> bool {
+        self.known.contains(&key(path))
+    }
+
+    /// Вміст файла вже в запиті. `block`: інших непрочитаних файлів немає,
+    /// тож `read_file` нічого не дасть.
+    pub fn on_shown(&mut self, path: &str, block: bool) {
+        let key = key(path);
+        self.known.insert(key.clone());
+        self.fresh_reads.insert(key);
+        self.read_blocked |= block;
+    }
+
+    /// Викликати після `on_build` з помилками. Виправлена помилка відкриває наступну,
+    /// тож межа невдалих збірок рахує лише ті, що нічого нового не дали.
+    pub fn on_error(&mut self, headline: &str) {
+        if self.seen_errors.insert(headline.to_owned()) {
+            self.failed_builds = 1;
+        }
+    }
+
+    pub fn read_blocked(&self) -> bool {
+        self.read_blocked
+    }
+
+    /// Запуск після `done` дав помилку: до наступного запису дозволені лише правки.
+    pub fn on_run_failed(&mut self) {
+        self.run_failed = true;
+        self.failed_runs += 1;
+    }
+
+    pub fn must_write(&self) -> bool {
+        self.run_failed
     }
 
     pub fn on_write(&mut self, path: &str) {
@@ -234,6 +294,9 @@ impl Flow {
         self.edit_only = 0;
         self.replace_blocked = false;
         self.unchanged = 0;
+        self.fresh_reads.clear();
+        self.read_blocked = false;
+        self.run_failed = false;
     }
 
     /// `warned` має сенс лише для `test` (попередження з додаткового `cargo check`).
@@ -315,6 +378,19 @@ mod tests {
         flow.on_build(true, false, false);
         flow.on_build(true, true, true);
         assert_eq!(flow.failed_builds, 0);
+    }
+
+    #[test]
+    fn new_error_is_progress_and_repeats_are_not() {
+        let mut flow = Flow::default();
+        for headline in ["a", "a", "a", "b"] {
+            flow.on_build(true, false, false);
+            flow.on_error(headline);
+        }
+        assert_eq!(flow.failed_builds, 1);
+        flow.on_build(true, false, false);
+        flow.on_error("a");
+        assert_eq!(flow.failed_builds, 2);
     }
 
     #[test]
@@ -407,6 +483,32 @@ mod tests {
         flow.force_edit();
         flow.on_write("a.rs");
         assert!(!flow.take_edit_only());
+    }
+
+    #[test]
+    fn repeated_read_is_flagged_until_write() {
+        let mut flow = Flow::default();
+        assert!(!flow.on_read("src/main.rs"));
+        assert!(!flow.read_blocked());
+        assert!(flow.on_read("./src/main.rs"));
+        assert!(flow.read_blocked());
+        flow.on_write("src/main.rs");
+        assert!(!flow.read_blocked());
+        assert!(!flow.on_read("src/main.rs"));
+    }
+
+    #[test]
+    fn failed_run_blocks_done_until_write() {
+        let mut flow = Flow::default();
+        flow.on_build(true, true, false);
+        assert!(flow.allow_done().is_ok() && !flow.must_write());
+        flow.on_run_failed();
+        assert!(flow.allow_done().is_err() && flow.must_write());
+        flow.on_write("src/main.rs");
+        assert!(!flow.must_write());
+        flow.on_build(true, true, false);
+        assert!(flow.allow_done().is_ok());
+        assert_eq!(flow.failed_runs, 1);
     }
 
     #[test]

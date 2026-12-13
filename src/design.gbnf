@@ -1,0 +1,10 @@
+root ::= "{" ws "\"steps\":" ws steps ws "}"
+steps ::= "[" ws step ("," ws step){1,3} ws "]"
+step ::= "{" ws "\"goal\":" ws goal "," ws "\"uses\":" ws uses "," ws "\"test\":" ws test ws "}"
+goal ::= "\"" char{1,200} "\""
+test ::= "\"" char{1,100} "\""
+uses ::= "[" ws (item ("," ws item){0,3})? ws "]"
+item ::= "\"api\""
+char ::= [^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" hex hex hex hex)
+hex ::= [0-9a-fA-F]
+ws ::= [ \n]?

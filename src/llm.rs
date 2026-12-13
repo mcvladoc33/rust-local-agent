@@ -105,6 +105,21 @@ fn common_len<T: PartialEq>(a: &[T], b: &[T]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+/// Чи закінчується вивід хвостом, що повторюється (від 1 до 48 токенів, щонайменше
+/// 6 разів і 60 токенів). Так модель зациклюється: без зупинки вона лишень витрачає
+/// решту `max_tokens` (у прогоні 1024 токени, 223 с) і дає непридатний JSON.
+fn is_looping<T: PartialEq>(out: &[T]) -> bool {
+    const MIN_SPAN: usize = 60;
+    const MIN_REPEATS: usize = 6;
+    (1..=48).any(|period| {
+        let span = period * MIN_SPAN.div_ceil(period).max(MIN_REPEATS);
+        out.len() >= span && {
+            let tail = &out[out.len() - span..];
+            tail.chunks(period).all(|chunk| chunk == &tail[..period])
+        }
+    })
+}
+
 /// Чи дозволяє граматика цей токен у поточному стані. Стан не змінюється.
 pub fn token_allowed(grammar: &mut LlamaSampler, token: LlamaToken) -> bool {
     let mut one = LlamaTokenDataArray::new(vec![LlamaTokenData::new(token, 0.0, 0.0)], false);
@@ -178,6 +193,8 @@ impl Engine {
             ctx: self.model.new_context(&self.backend, ctx_params)?,
             system: None,
             latest: None,
+            pinned: String::new(),
+            task: None,
         })
     }
 }
@@ -202,13 +219,28 @@ pub struct Session<'a> {
     system: Option<Checkpoint>,
     /// Стан перед кінцем попереднього запиту.
     latest: Option<Checkpoint>,
+    /// Незмінний початок `user` (завдання й картки API) і стан після нього:
+    /// переживає заміну історії, після якої `latest` уже не префікс.
+    pinned: String,
+    task: Option<Checkpoint>,
 }
 
 impl Session<'_> {
+    /// Запам'ятовує початок `user`, спільний для всіх наступних запитів.
+    pub fn pin(&mut self, user_start: &str) {
+        self.pinned = user_start.to_owned();
+        self.task = None;
+    }
+
     /// Повертає контекст до найдовшого відомого початку і дає його довжину.
     fn restore(&mut self, tokens: &[LlamaToken]) -> usize {
         self.ctx.clear_kv_cache();
-        let saved: Vec<&Checkpoint> = self.system.iter().chain(&self.latest).collect();
+        let saved: Vec<&Checkpoint> = self
+            .system
+            .iter()
+            .chain(&self.task)
+            .chain(&self.latest)
+            .collect();
         let prefixes: Vec<&[LlamaToken]> = saved.iter().map(|c| c.tokens.as_slice()).collect();
         let Some(best) = best_prefix(&prefixes, tokens) else {
             return 0;
@@ -310,6 +342,16 @@ impl Session<'_> {
             }
             done = system_end;
         }
+        if !self.pinned.is_empty() && user.starts_with(&self.pinned) {
+            let task_end = self.boundary(&tokens, system, &self.pinned);
+            if done < task_end {
+                self.decode(batch, &tokens, done, task_end)?;
+                if task_end <= limit {
+                    self.task = Some(self.checkpoint(&tokens[..task_end])?);
+                }
+                done = task_end;
+            }
+        }
         let stable_end = self.boundary(&tokens, system, user);
         if done < stable_end {
             self.decode(batch, &tokens, done, stable_end)?;
@@ -391,6 +433,7 @@ impl Session<'_> {
         let started = Instant::now();
         let mut pending = Vec::new();
         let mut output_tokens = 0;
+        let mut produced: Vec<LlamaToken> = Vec::new();
         let mut sample_time = Duration::ZERO;
         for pos in (i32::try_from(tokens.len())?..).take(cfg.max_tokens) {
             let sampling = Instant::now();
@@ -404,8 +447,13 @@ impl Session<'_> {
                 grammar.accept(token);
             }
             output_tokens += 1;
+            produced.push(token);
             pending.extend(vocab.token_to_piece(token, false, None));
             write_utf8(&mut pending, out)?;
+            if is_looping(&produced) {
+                eprintln!("\nувага: відповідь зациклилась, генерацію зупинено");
+                break;
+            }
             batch.clear();
             batch.add(token, pos, &[0], true)?;
             self.ctx.decode(&mut batch)?;
@@ -443,6 +491,19 @@ mod tests {
         let (mut pending, mut out) = (vec![b'a', 0xFF, b'b'], Vec::new());
         write_utf8(&mut pending, &mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "a\u{FFFD}b");
+    }
+
+    #[test]
+    fn detects_repeating_tail() {
+        let mut out: Vec<u32> = (100..200).collect();
+        assert!(!is_looping(&out));
+        out.extend((1..=10).cycle().take(50));
+        assert!(!is_looping(&out), "п'ять повторів по 10 токенів ще не цикл");
+        out.extend((1..=10).cycle().take(10));
+        assert!(is_looping(&out));
+        assert!(is_looping(&[7; 60]));
+        assert!(!is_looping(&[7; 59]));
+        assert!(!is_looping::<u32>(&[]));
     }
 
     #[test]
