@@ -7,6 +7,8 @@ struct Function {
     name: String,
     /// Текст без коментарів і зайвих пробілів: за ним видно, чи функція змінилась.
     code: String,
+    /// Лише тіло `{ ... }` без коментарів і зайвих пробілів: за ним видно перейменований тест.
+    body: String,
     /// Назви, які тіло викликає чи передає як значення.
     calls: HashSet<String>,
     /// Усі назви тіла: за ними видно, що тест працює з типом.
@@ -254,6 +256,10 @@ fn functions(source: &str) -> Vec<Function> {
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" "),
+            body: plain[open..end]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
             calls: names
                 .iter()
                 .filter(|(i, word)| is_call(body, *i, word))
@@ -324,21 +330,33 @@ pub fn untested(changes: &[(String, String, String)], sources: &[String]) -> Vec
 }
 
 /// Тести, що були до завдання, а тепер зникли з усього коду проєкту.
-/// Перенесений в інший файл тест не рахується; перейменований рахується зниклим.
+/// Перенесений в інший файл тест не рахується зниклим. Перейменований теж: якщо серед
+/// нових тестів (назв яких не було до завдання) є тест із тим самим тілом, старий не зник.
 pub fn removed_tests(
     changes: &[(String, String, String)],
     sources: &[String],
 ) -> Vec<(String, String)> {
-    let now: HashSet<String> = sources
+    let old_names: HashSet<String> = changes
+        .iter()
+        .flat_map(|(_, old, _)| functions(old))
+        .filter(|f| f.test)
+        .map(|f| f.name)
+        .collect();
+    let current: Vec<Function> = sources
         .iter()
         .flat_map(|s| functions(s))
         .filter(|f| f.test)
-        .map(|f| f.name)
+        .collect();
+    let now: HashSet<&str> = current.iter().map(|f| f.name.as_str()).collect();
+    let renamed: HashSet<&str> = current
+        .iter()
+        .filter(|f| !old_names.contains(&f.name))
+        .map(|f| f.body.as_str())
         .collect();
     let mut gone = Vec::new();
     for (file, old, _) in changes {
         for f in functions(old).into_iter().filter(|f| f.test) {
-            if !now.contains(&f.name) {
+            if !now.contains(f.name.as_str()) && !renamed.contains(f.body.as_str()) {
                 gone.push((file.clone(), f.name));
             }
         }
@@ -418,5 +436,17 @@ mod tests {
         assert_eq!(gone, [("src/main.rs".to_owned(), "goes".to_owned())]);
         // Тест, перенесений в інший файл, не зник.
         assert!(removed_tests(&changes, &[new.to_owned(), old.to_owned()]).is_empty());
+    }
+
+    #[test]
+    fn renamed_test_with_the_same_body_is_not_removed() {
+        let old = "fn a() -> u8 { 1 }\n#[test]\nfn t() { assert_eq!(a(), 1); }\n";
+        let new = "fn a() -> u8 { 1 }\n#[test]\nfn t_positive() { assert_eq!(a(), 1); }\n";
+        let changes = [("src/main.rs".to_owned(), old.to_owned(), new.to_owned())];
+        assert!(removed_tests(&changes, &[new.to_owned()]).is_empty());
+        // Інше очікування це вже інший тест: старий справді зник.
+        let other = "fn a() -> u8 { 1 }\n#[test]\nfn t_positive() { assert_eq!(a(), 2); }\n";
+        let changes = [("src/main.rs".to_owned(), old.to_owned(), other.to_owned())];
+        assert_eq!(removed_tests(&changes, &[other.to_owned()]).len(), 1);
     }
 }

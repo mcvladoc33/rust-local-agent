@@ -57,7 +57,7 @@ Tools:
 Rules: read a file before changing it. Never invent external crate methods: look them up with docs.
 replace_in_file: old is 1-3 lines copied exactly from read_file; to rewrite a whole file use write_file. Do not edit Cargo.toml unless the task needs it.
 Put tests in the same file: #[cfg(test)] mod tests with #[test] fns (a binary crate cannot be imported from tests/). Command-line arguments are positional (std::env::args or a clap struct without #[arg(long)]) unless the task names flags. If the task shows a crate example, copy its API.
-Write tests for new code; one assert_eq per test on the whole result, e.g. assert_eq!(f(x), (1, 2)). Fix compiler warnings: call an unused function from main. #[allow] is forbidden. test runs automatically after each change; call done when it is OK."#;
+Write tests for new code; one assert_eq per test on the whole result, e.g. assert_eq!(f(x), (1, 2)). Fix compiler warnings: call an unused function from main. #[allow] is forbidden. main must do only what the task asks: replace the default Hello world println with the real call and its output, no extra demo prints. test runs automatically after each change; call done when it is OK."#;
 
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(tag = "tool", content = "args", rename_all = "snake_case")]
@@ -398,6 +398,10 @@ impl Session<'_> {
                 self.save(path, &file, &text, &changed)
             }
             Call::Docs { krate, query } => {
+                ensure!(
+                    !matches!(krate.trim(), "std" | "core" | "alloc" | "rust"),
+                    "docs лише для зовнішніх крейтів із Cargo.toml; std відомий, пиши код без docs"
+                );
                 self.flow.begin_docs(krate, query)?;
                 let found = docs::lookup(&self.root, krate, query, 3)?;
                 Ok(clip(&found, MAX_RESULT_CHARS))
@@ -2251,6 +2255,38 @@ warning: `ram` (bin \"ram\") generated 2 warnings\n";
             error.contains("ЗНИК ТЕСТ") && error.contains("`t` (src/a.rs)"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn renamed_test_does_not_block_done() {
+        let temp = Temp::new("renamed_test");
+        let old = "fn a() -> u8 { 1 }\n#[test]\nfn t() { assert_eq!(a(), 1); }\n";
+        fs::write(temp.0.join("src/a.rs"), old).unwrap();
+        let mut allow = |_: &str| true;
+        let mut session = Session::new(temp.0.clone(), &mut allow);
+        session.execute(&read_a()).unwrap();
+        let new = "fn a() -> u8 { 1 }\n#[test]\nfn t_positive() { assert_eq!(a(), 1); }\n";
+        let write = Call::WriteFile {
+            path: "./src/a.rs".into(),
+            content: new.into(),
+        };
+        session.execute(&write).unwrap();
+        session.flow.on_build(true, true, false);
+        assert!(session.allow_done().is_ok());
+    }
+
+    #[test]
+    fn docs_for_std_are_refused_without_counting() {
+        let temp = Temp::new("docs_std");
+        let mut allow = |_: &str| true;
+        let mut session = Session::new(temp.0.clone(), &mut allow);
+        let call = Call::Docs {
+            krate: "std".into(),
+            query: "println".into(),
+        };
+        let error = session.execute(&call).unwrap_err();
+        assert!(format!("{error}").contains("std відомий"), "{error}");
+        assert!(!session.flow.docs_blocked());
     }
 
     #[test]
