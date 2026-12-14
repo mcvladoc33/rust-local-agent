@@ -2,9 +2,9 @@
 use crate::{
     api,
     config::Config,
-    docs,
+    coverage, docs,
     flow::{self, Flow},
-    llm::Engine,
+    llm::Model,
     plan::PlanStep,
     tools,
 };
@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use similar::TextDiff;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -29,6 +29,8 @@ const MAX_NOTES: usize = 4;
 const MAX_FAILED_BUILDS: usize = 5;
 /// Далі модель лише повторюється, а кожен крок на CPU коштує хвилини.
 const MAX_UNCHANGED: usize = 3;
+/// Стільки обірваних відповідей поспіль: крок завеликий для `max_tokens`.
+const MAX_TRUNCATED: usize = 3;
 /// Програма тричі не запустилась після `done`: модель не знає, як виправити.
 const MAX_FAILED_RUNS: usize = 3;
 /// Програма, що чекає чи крутиться в циклі, не повинна тримати звіт чверть години.
@@ -288,6 +290,23 @@ fn passed_tests(log: &str) -> usize {
         .sum()
 }
 
+/// Увесь `.rs` у теці, рекурсивно. Символічні посилання пропускаються.
+fn rust_sources(dir: &Path, found: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => rust_sources(&path, found),
+            Ok(kind) if kind.is_file() && path.extension().is_some_and(|e| e == "rs") => {
+                found.extend(fs::read_to_string(&path).ok());
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Стан одного завдання.
 pub struct Session<'a> {
     pub root: PathBuf,
@@ -297,6 +316,8 @@ pub struct Session<'a> {
     pub flow: Flow,
     /// Для звіту: записані файли й тести, що пройшли в останньому `test`.
     changed: BTreeSet<String>,
+    /// Вміст `.rs` у `src` до першого запису: з ним порівнюються змінені функції.
+    originals: BTreeMap<String, String>,
     tests_passed: usize,
     /// Крок із «## Кроки»: `done` без жодної зміни означав би, що його пропущено.
     require_change: bool,
@@ -311,6 +332,7 @@ impl<'a> Session<'a> {
             confirm,
             flow: Flow::default(),
             changed: BTreeSet::new(),
+            originals: BTreeMap::new(),
             tests_passed: 0,
             require_change: false,
             helper: false,
@@ -375,14 +397,64 @@ impl Session<'_> {
             Call::Check {} => self.build(&["check", "--all-targets", "--color=never"]),
             Call::Test {} => self.build(&["test", "--color=never"]),
             Call::Done { summary } => {
-                ensure!(
-                    !self.require_change || !self.changed.is_empty(),
-                    "цей крок ще не виконано: спершу зміни код і додай для нього тест"
-                );
-                self.flow.allow_done()?;
+                self.allow_done()?;
                 Ok(summary.clone())
             }
         }
+    }
+
+    /// Усі умови `done`: крок виконано, `test` чистий, змінені функції мають тести.
+    fn allow_done(&self) -> Result<()> {
+        ensure!(
+            !self.require_change || !self.changed.is_empty(),
+            "цей крок ще не виконано: спершу зміни код і додай для нього тест"
+        );
+        self.flow.allow_done()?;
+        if let Some(problem) = self.untested() {
+            bail!("{problem}");
+        }
+        Ok(())
+    }
+
+    /// Що не дає `done` щодо тестів: зниклий тест або нова чи змінена функція без тесту.
+    fn untested(&self) -> Option<String> {
+        let changes: Vec<(String, String, String)> = self
+            .originals
+            .iter()
+            .filter_map(|(name, old)| {
+                let file = resolve(&self.root, name).ok()?;
+                let new = fs::read_to_string(file).ok()?;
+                Some((name.clone(), old.clone(), new))
+            })
+            .collect();
+        let mut sources = Vec::new();
+        for dir in ["src", "tests"] {
+            rust_sources(&self.root.join(dir), &mut sources);
+        }
+        // Зелені тести нічого не варті, якщо модель стерла тест, що був до завдання.
+        let removed = coverage::removed_tests(&changes, &sources);
+        if !removed.is_empty() {
+            let names: Vec<String> = removed
+                .iter()
+                .map(|(file, name)| format!("`{name}` ({file})"))
+                .collect();
+            return Some(format!(
+                "ЗНИК ТЕСТ: {}. Поверни його в код: тести, що були до завдання, видаляти не можна.",
+                names.join(", ")
+            ));
+        }
+        let missing = coverage::untested(&changes, &sources);
+        if missing.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = missing
+            .iter()
+            .map(|(file, name)| format!("`{name}` ({file})"))
+            .collect();
+        Some(format!(
+            "НЕМАЄ ТЕСТУ для {}: додай #[test], який викликає цю функцію й порівнює результат. Якщо її неможливо перевірити (читає ввід, лише друкує), перенеси її код у main.",
+            names.join(", ")
+        ))
     }
 
     /// Підсумок після `done`. Факти збирає код: модель може стверджувати що завгодно.
@@ -453,7 +525,7 @@ impl Session<'_> {
         // Файл уже записаний: відмова від запуску не скасовує цього.
         Ok(match self.execute(&Call::Test {}) {
             Ok(report) => {
-                let next = if self.flow.allow_done().is_ok() {
+                let next = if self.allow_done().is_ok() {
                     "\nЯкщо завдання виконано, виклич done."
                 } else {
                     ""
@@ -492,6 +564,10 @@ impl Session<'_> {
         }
         fs::write(file, new)?;
         self.flow.on_write(name);
+        let key = flow::key(name);
+        if key.starts_with("src/") && key.ends_with(".rs") {
+            self.originals.entry(key).or_insert_with(|| old.to_owned());
+        }
         self.changed.insert(name.replace('\\', "/"));
         Ok(format!("записано {name}"))
     }
@@ -507,10 +583,22 @@ impl Session<'_> {
                 tried.join("\n")
             ));
         }
-        let text = resolve(&self.root, &path)
+        let source = resolve(&self.root, &path)
             .ok()
-            .and_then(|file| fs::read_to_string(file).ok())
+            .and_then(|file| fs::read_to_string(file).ok());
+        let text = source
+            .as_ref()
             .filter(|text| text.chars().count() <= MAX_SHOWN_FILE);
+        // Великий файл не показується цілим: модель читає його й переписує повністю
+        // (~4 хв), тож замість нього лише місце з помилки.
+        let part = source
+            .as_ref()
+            .filter(|_| text.is_none())
+            .and_then(|source| {
+                let line = report_line(report, &path)?;
+                let shown = function_around(source, line).or_else(|| lines_around(source, line))?;
+                Some((line, shown))
+            });
         let broken = report
             .lines()
             .any(|l| l.starts_with("error[") || l.starts_with("error:"));
@@ -530,6 +618,20 @@ impl Session<'_> {
             entry.push_str(&format!(
                 "ЗАРАЗ у {path} (читати не треба):\n```rust\n{}\n```\n",
                 text.trim_end()
+            ));
+        } else if let Some((line, shown)) = part {
+            if broken || report.contains("panicked at") {
+                self.flow.force_edit();
+                advice = "Файл великий, тому показано лише місце з проблемою. Виправ лише її через replace_in_file: old це 1-3 рядки з фрагмента вище, дослівно.";
+                if tried.contains(&note(report)) {
+                    advice = "Ця проблема вже була: той спосіб не працює. Не повертайся до нього, візьми інший метод чи поле зі списку з вихідників. Виправ через replace_in_file.";
+                }
+            }
+            let block = !self.has_unread(&path);
+            self.flow.on_shown(&path, block);
+            entry.push_str(&format!(
+                "ФРАГМЕНТ {path}, рядок {line} (увесь файл читати не треба):\n```rust\n{}\n```\n",
+                shown.trim_end()
             ));
         }
         entry.push_str(&format!("РЕЗУЛЬТАТ:\n{report}\n{advice}"));
@@ -720,6 +822,13 @@ impl Session<'_> {
             report = format!("{hint}\n{report}");
             self.flow.force_edit();
         }
+        // Чистий `test` ще не означає `done`: модель має знати, чого бракує.
+        if args[0] == "test"
+            && self.flow.allow_done().is_ok()
+            && let Some(problem) = self.untested()
+        {
+            report = format!("{problem}\n{report}");
+        }
         Ok(clip(
             &format!("cargo {}: {status}\n{report}", args[0]),
             MAX_RESULT_CHARS,
@@ -869,6 +978,31 @@ fn similar_line<'a>(source: &'a str, function: &str) -> Option<&'a str> {
         .lines()
         .find(|line| calls(line).iter().any(|c| wanted.contains(c)))?;
     product.lines().find(|l| *l == found).map(str::trim)
+}
+
+/// Рядок файла `path`, до якого веде звіт: `--> файл:рядок`, паніка тесту чи невикористана функція.
+fn report_line(report: &str, path: &str) -> Option<usize> {
+    let arrow = report
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix("--> "))
+        .and_then(|at| {
+            let mut parts = at.split(':');
+            let file = parts.next()?.replace('\\', "/");
+            Some((file, parts.next()?.parse().ok()?))
+        });
+    let unused = unused_function(report).map(|(_, file, line)| (file, line));
+    [arrow, panic_location(report), unused]
+        .into_iter()
+        .flatten()
+        .find(|(file, _)| flow::key(file) == flow::key(path))
+        .map(|(_, line)| line)
+}
+
+/// Рядок `line` (від 1) із сусідніми: коли він поза функцією (наприклад, `use`).
+fn lines_around(source: &str, line: usize) -> Option<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let at = line.checked_sub(1).filter(|&i| i < lines.len())?;
+    Some(lines[at.saturating_sub(1)..=(at + 1).min(lines.len() - 1)].join("\n"))
 }
 
 /// Функція, в якій рядок `line` (від 1), дослівно: з неї модель копіює `old`.
@@ -1082,7 +1216,7 @@ pub fn fit_history(task: &str, history: &[String], fits: impl Fn(&str) -> bool) 
 /// Без розділу «## Кроки» завдання виконується цілим. З ним кроки йдуть по черзі,
 /// кожен з чистою історією й готовий лише після власної зміни та чистого `test`.
 pub fn run(
-    engine: &Engine,
+    engine: &dyn Model,
     cfg: &Config,
     root: &Path,
     task: &str,
@@ -1229,7 +1363,7 @@ fn parse_split(raw: &str) -> Result<Vec<String>> {
 /// Спільне для кроків одного завдання.
 #[derive(Clone, Copy)]
 struct Env<'a> {
-    engine: &'a Engine,
+    engine: &'a dyn Model,
     cfg: &'a Config,
     root: &'a Path,
     run_args: &'a [String],
@@ -1277,7 +1411,7 @@ fn recover(
     eprintln!("\nкрок завис ({}): ділю його на менші", stall.reason);
     let mut raw = Vec::new();
     engine
-        .session(cfg)?
+        .chat(cfg)?
         .generate(cfg, SPLIT_SYSTEM, &user, Some(SPLIT_GRAMMAR), &mut raw)?;
     let parts = parse_split(&String::from_utf8_lossy(&raw))?;
     let mut all: Vec<(bool, String)> = steps[..index].to_vec();
@@ -1360,7 +1494,7 @@ fn without_goal(header: &str) -> String {
 }
 
 fn run_part(
-    engine: &Engine,
+    engine: &dyn Model,
     cfg: &Config,
     root: &Path,
     task: &str,
@@ -1382,7 +1516,7 @@ fn run_part(
     let mut session = Session::new(root.to_owned(), confirm);
     session.require_change = require_change;
     session.helper = task.ends_with(HELPER_STEP);
-    let mut context = engine.session(cfg)?;
+    let mut context = engine.chat(cfg)?;
     let mut history = Vec::new();
     let mut tried: Vec<String> = Vec::new();
     let full_task = with_examples(&mut session, task, &mut |task, names| {
@@ -1428,8 +1562,7 @@ fn run_part(
             session.flow.phase().label()
         );
         let edit_only = session.flow.take_edit_only();
-        let can_done = session.flow.allow_done().is_ok()
-            && (!session.require_change || !session.changed.is_empty());
+        let can_done = session.allow_done().is_ok();
         let rules = grammar(
             session.flow.docs_blocked(),
             edit_only,
@@ -1446,6 +1579,7 @@ fn run_part(
         let mut written = None;
         let (shown, result) = match serde_json::from_str::<Call>(&raw) {
             Ok(call) => {
+                session.flow.on_complete();
                 if let Call::WriteFile { path, .. } | Call::ReplaceInFile { path, .. } = &call {
                     written = Some(path.clone());
                 }
@@ -1467,17 +1601,24 @@ fn run_part(
                     (clip(&raw, 600), result)
                 }
             }
-            Err(error) => (
-                clip(&raw, 200),
-                Err(anyhow::anyhow!(
-                    "JSON неповний (перевищено max_tokens або модель зациклилась): {error}"
-                )),
-            ),
+            Err(error) => {
+                let can_edit = root.join("src/main.rs").is_file();
+                session.flow.on_truncated(can_edit);
+                (
+                    clip(&raw, 200),
+                    Err(anyhow::anyhow!(
+                        "JSON неповний (перевищено max_tokens або модель зациклилась): {error}. Не переписуй увесь файл: зміни лише потрібні рядки через replace_in_file"
+                    )),
+                )
+            }
         };
         let result = result.unwrap_or_else(|error| format!("ПОМИЛКА: {error:#}"));
         let shown = forget_failed(shown, &result);
         eprintln!("{}", clip(&result, 800));
-        last_report = clip(&result, 700);
+        // Розбиттю завислого кроку потрібна помилка збірки, а не «файл не змінився».
+        if !result.starts_with("ПОМИЛКА") || last_report.is_empty() {
+            last_report = clip(&result, 700);
+        }
         // Код записано, але збірка не чиста: далі лише ця проблема та поточний файл.
         match written {
             Some(path)
@@ -1498,6 +1639,13 @@ fn run_part(
         if session.flow.unchanged >= MAX_UNCHANGED {
             return Err(Stalled {
                 reason: format!("модель {MAX_UNCHANGED} рази не змінила файл"),
+                last: last_report,
+            }
+            .into());
+        }
+        if session.flow.truncated >= MAX_TRUNCATED {
+            return Err(Stalled {
+                reason: format!("{MAX_TRUNCATED} відповіді поспіль обірвались"),
                 last: last_report,
             }
             .into());
@@ -1874,6 +2022,37 @@ warning: `ram` (bin \"ram\") generated 2 warnings\n";
     }
 
     #[test]
+    fn large_file_shows_only_the_failing_function() {
+        let temp = Temp::new("large");
+        let filler = format!("// {}\n", "x".repeat(MAX_SHOWN_FILE));
+        let code = format!("{filler}fn a() {{}}\nfn b() -> u8 {{\n    1\n}}\n");
+        fs::write(temp.0.join("src/a.rs"), &code).unwrap();
+        let mut allow = |_: &str| true;
+        let mut session = Session::new(temp.0.clone(), &mut allow);
+        let report = "cargo test: ПОМИЛКА\nerror[E0308]: x\n --> src/a.rs:4:5";
+        let entry = session.focus("src/a.rs", &[], report);
+        for part in [
+            "ФРАГМЕНТ src/a.rs, рядок 4",
+            "fn b() -> u8",
+            "    1",
+            "replace_in_file",
+        ] {
+            assert!(entry.contains(part), "{part}: {entry}");
+        }
+        assert!(!entry.contains("fn a()") && !entry.contains(&"x".repeat(50)));
+        assert!(session.flow.take_edit_only());
+        assert!(session.flow.allow_change("src/a.rs", true).is_ok());
+        assert_eq!(report_line(report, "./src/a.rs"), Some(4));
+        assert_eq!(report_line(report, "src/b.rs"), None);
+        assert_eq!(
+            report_line("thread 't' panicked at src\\a.rs:7:9:", "src/a.rs"),
+            Some(7)
+        );
+        assert_eq!(lines_around("a\nb\nc\nd", 1).unwrap(), "a\nb");
+        assert_eq!(lines_around("a\nb\nc\nd", 4).unwrap(), "c\nd");
+    }
+
+    #[test]
     fn arity_error_names_the_method_and_drops_removal_advice() {
         let log = "error[E0061]: this method takes 2 arguments but 3 arguments were supplied\nnote: method defined here\n73 |     fn render(self, area: Rect, buf: &mut Buffer)\nhelp: remove the extra argument\n29 +     list.render(area);\nЩе помилок: 2.";
         assert_eq!(arity_error(log), Some(("render".into(), 3)));
@@ -1928,6 +2107,53 @@ warning: `ram` (bin \"ram\") generated 2 warnings\n";
             "{left}"
         );
         assert!(has_warnings(&left));
+    }
+
+    #[test]
+    fn done_needs_a_test_for_each_changed_function() {
+        let temp = Temp::new("coverage");
+        let mut allow = |_: &str| true;
+        let mut session = Session::new(temp.0.clone(), &mut allow);
+        session.execute(&read_a()).unwrap();
+        let write = |content: &str| Call::WriteFile {
+            path: "./src/a.rs".into(),
+            content: content.into(),
+        };
+        let code = "fn a() {}\nfn b() -> u8 { 1 }\n";
+        session.execute(&write(code)).unwrap();
+        // `test` тут не запускається: перевіряється лише правило про покриття.
+        session.flow.on_build(true, true, false);
+        let error = format!("{}", session.allow_done().unwrap_err());
+        assert!(
+            error.contains("`b` (src/a.rs)") && !error.contains("`a`"),
+            "{error}"
+        );
+        let tested = format!("{code}#[test]\nfn t() {{ assert_eq!(b(), 1); }}\n");
+        session.execute(&write(&tested)).unwrap();
+        session.flow.on_build(true, true, false);
+        assert!(session.allow_done().is_ok());
+    }
+
+    #[test]
+    fn done_is_blocked_when_a_test_disappears() {
+        let temp = Temp::new("removed_test");
+        let old = "fn a() -> u8 { 1 }\n#[test]\nfn t() { assert_eq!(a(), 1); }\n";
+        fs::write(temp.0.join("src/a.rs"), old).unwrap();
+        let mut allow = |_: &str| true;
+        let mut session = Session::new(temp.0.clone(), &mut allow);
+        session.execute(&read_a()).unwrap();
+        let new = "fn a() -> u8 { 2 }\n#[test]\nfn other() { assert_eq!(a(), 2); }\n";
+        let write = Call::WriteFile {
+            path: "./src/a.rs".into(),
+            content: new.into(),
+        };
+        session.execute(&write).unwrap();
+        session.flow.on_build(true, true, false);
+        let error = format!("{}", session.allow_done().unwrap_err());
+        assert!(
+            error.contains("ЗНИК ТЕСТ") && error.contains("`t` (src/a.rs)"),
+            "{error}"
+        );
     }
 
     #[test]

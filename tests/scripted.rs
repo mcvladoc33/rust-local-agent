@@ -1,0 +1,246 @@
+//! Цикл `task` без моделі: відповіді написані заздалегідь, а файли, `cargo test`
+//! і правила агента справжні. Запуск: cargo test --test scripted
+//!
+//! Перевіряє код агента, а не якість моделі чи промптів.
+use anyhow::{Context, Result, ensure};
+use rust_local_agent::{
+    agent, build,
+    config::Config,
+    design,
+    llm::{Chat, Model, Stats},
+    plan,
+};
+use std::{cell::RefCell, collections::VecDeque, fs, io::Write, path::PathBuf};
+
+/// Правильний код із тестом.
+const GOOD: &str = r#"fn sum(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+fn main() {
+    println!("{}", sum(2, 3));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adds() {
+        assert_eq!(sum(2, 3), 5);
+    }
+}
+"#;
+
+/// Що агент надіслав «моделі».
+struct Request {
+    user: String,
+    /// Рядок `call ::= ...` граматики: які інструменти дозволені на цьому кроці.
+    allowed: String,
+}
+
+struct Script {
+    answers: RefCell<VecDeque<String>>,
+    requests: RefCell<Vec<Request>>,
+}
+
+impl Script {
+    fn new(answers: &[String]) -> Self {
+        Self {
+            answers: RefCell::new(answers.iter().cloned().collect()),
+            requests: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl Model for Script {
+    fn count_tokens(&self, system: &str, user: &str) -> usize {
+        (system.chars().count() + user.chars().count()) / 4
+    }
+
+    fn chat(&self, _: &Config) -> Result<Box<dyn Chat + '_>> {
+        Ok(Box::new(Replay(self)))
+    }
+}
+
+struct Replay<'a>(&'a Script);
+
+impl Chat for Replay<'_> {
+    fn pin(&mut self, _: &str) {}
+
+    fn generate(
+        &mut self,
+        _: &Config,
+        _: &str,
+        user: &str,
+        grammar: Option<&str>,
+        out: &mut dyn Write,
+    ) -> Result<Stats> {
+        let answer = self
+            .0
+            .answers
+            .borrow_mut()
+            .pop_front()
+            .context("заготовлені відповіді скінчились")?;
+        let allowed = grammar
+            .and_then(|g| g.lines().find(|l| l.starts_with("call ::=")))
+            .unwrap_or_default()
+            .to_owned();
+        // Справжня модель не може відповісти всупереч граматиці, тож і заглушка теж.
+        // Обірвану відповідь і відповіді `plan`/`design` (без `tool`) не перевіряємо.
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&answer)
+            && let Some(tool) = json["tool"].as_str()
+        {
+            let rule = tool.split('_').next().unwrap_or_default();
+            ensure!(
+                allowed.split_whitespace().any(|word| word == rule),
+                "граматика забороняє {tool}: {allowed}"
+            );
+        }
+        self.0.requests.borrow_mut().push(Request {
+            user: user.to_owned(),
+            allowed,
+        });
+        out.write_all(answer.as_bytes())?;
+        Ok(Stats::default())
+    }
+}
+
+/// Тимчасовий порожній проєкт cargo, що прибирається після тесту.
+struct Project(PathBuf);
+
+impl Project {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("scripted-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"scripted\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        Self(dir)
+    }
+
+    /// Запускає `task` із заготовленими відповідями; на всі запитання агента «так».
+    fn task(&self, script: &Script) -> String {
+        let summary = agent::run(
+            script,
+            &Config::default(),
+            &self.0,
+            "додай функцію суми з тестом",
+            &mut |_| true,
+            &[],
+        )
+        .unwrap();
+        assert!(script.answers.borrow().is_empty(), "лишились відповіді");
+        summary
+    }
+
+    fn code(&self) -> String {
+        fs::read_to_string(self.0.join("src/main.rs")).unwrap()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write(content: &str) -> String {
+    serde_json::json!({"tool": "write_file", "args": {"path": "src/main.rs", "content": content}})
+        .to_string()
+}
+
+fn replace(old: &str, new: &str) -> String {
+    serde_json::json!({"tool": "replace_in_file", "args": {"path": "src/main.rs", "old": old, "new": new}})
+        .to_string()
+}
+
+fn done() -> String {
+    serde_json::json!({"tool": "done", "args": {"summary": "готово"}}).to_string()
+}
+
+#[test]
+fn good_code_finishes_in_two_steps() {
+    let project = Project::new("good");
+    let script = Script::new(&[write(GOOD), done()]);
+    let summary = project.task(&script);
+    assert!(summary.contains("кроків: 2"), "{summary}");
+    assert!(summary.contains("тестів пройшло: 1"), "{summary}");
+    let requests = script.requests.borrow();
+    // До чистого `test` інструмент `done` недоступний.
+    assert!(!requests[0].allowed.contains("done"));
+    assert!(requests[1].allowed.contains("done"));
+}
+
+#[test]
+fn failed_test_allows_only_a_point_fix() {
+    let project = Project::new("fix");
+    let wrong = GOOD.replace("a + b", "a - b");
+    let script = Script::new(&[write(&wrong), replace("a - b", "a + b"), done()]);
+    project.task(&script);
+    assert_eq!(project.code(), GOOD);
+    let requests = script.requests.borrow();
+    assert!(requests[1].user.contains("left: -1"), "{}", requests[1].user);
+    assert_eq!(requests[1].allowed.trim(), "call ::= replace");
+}
+
+#[test]
+fn truncated_answer_is_reported_and_recovered() {
+    let project = Project::new("cut");
+    let cut = r#"{"tool":"write_file","args":{"path":"src/"#.to_owned();
+    let script = Script::new(&[cut, replace("fn main() {}", GOOD), done()]);
+    project.task(&script);
+    let requests = script.requests.borrow();
+    assert!(requests[1].user.contains("JSON неповний"));
+    assert_eq!(requests[1].allowed.trim(), "call ::= replace");
+}
+
+/// Завдання записаного прогону: має збігатися з тим, що передавалось у `plan`.
+const RECORDED_TASK: &str = "CLI, що рахує голосні та приголосні латинські літери в тексті з аргументу командного рядка, окрема функція для кожного підрахунку. Лише стандартна бібліотека, з тестами";
+
+/// Відповіді одного етапу з `tests/fixtures/vowels/<етап>.jsonl`.
+fn recorded(stage: &str) -> Script {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("tests/fixtures/vowels/{stage}.jsonl"));
+    let answers: Vec<String> = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+        .lines()
+        .map(|line| {
+            let json: serde_json::Value = serde_json::from_str(line).unwrap();
+            json["answer"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    Script::new(&answers)
+}
+
+/// Повний шлях `plan` → `build` → `design` → `task` із записаними відповідями.
+#[test]
+#[ignore = "спершу запиши відповіді справжньої моделі (AGENT_RECORD)"]
+fn replays_recorded_run() {
+    let project = Project::new("replay");
+    let root = &project.0;
+    // `plan` і `build` починають з порожньої теки.
+    fs::remove_dir_all(root).unwrap();
+    let cfg = Config::default();
+    let yes = &mut |_: &str| true;
+
+    let script = recorded("plan");
+    let draft = plan::run(&script, &cfg, RECORDED_TASK, &mut std::io::sink()).unwrap();
+    assert!(plan::save(root, RECORDED_TASK, &draft, yes).unwrap());
+    assert!(script.answers.borrow().is_empty(), "plan: лишились відповіді");
+
+    assert!(build::prepare(root, yes).unwrap());
+
+    let script = recorded("design");
+    assert!(design::run(&script, &cfg, root, yes).unwrap());
+    assert!(script.answers.borrow().is_empty(), "design: лишились відповіді");
+
+    let script = recorded("task");
+    let task = fs::read_to_string(root.join("AGENT.md")).unwrap();
+    agent::run(&script, &cfg, root, task.trim(), yes, &["hello".to_owned()]).unwrap();
+    assert!(script.answers.borrow().is_empty(), "task: лишились відповіді");
+}

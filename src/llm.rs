@@ -20,6 +20,7 @@ use std::{
 
 pub const N_BATCH: usize = 512;
 
+#[derive(Default)]
 pub struct Stats {
     pub prompt_tokens: usize,
     /// Скільки токенів запиту взято зі знімка.
@@ -196,6 +197,54 @@ impl Engine {
             pinned: String::new(),
             task: None,
         })
+    }
+}
+
+/// Те, що потрібно циклу `task` від моделі. Окремо від `Engine`, щоб тести
+/// підставляли заздалегідь написані відповіді (`tests/scripted.rs`).
+pub trait Model {
+    /// Розмір повного промпту в токенах.
+    fn count_tokens(&self, system: &str, user: &str) -> usize;
+    fn chat(&self, cfg: &Config) -> Result<Box<dyn Chat + '_>>;
+}
+
+/// Один контекст генерації.
+pub trait Chat {
+    fn pin(&mut self, user_start: &str);
+    fn generate(
+        &mut self,
+        cfg: &Config,
+        system: &str,
+        user: &str,
+        grammar: Option<&str>,
+        out: &mut dyn Write,
+    ) -> Result<Stats>;
+}
+
+impl Model for Engine {
+    fn count_tokens(&self, system: &str, user: &str) -> usize {
+        Engine::count_tokens(self, system, user)
+    }
+
+    fn chat(&self, cfg: &Config) -> Result<Box<dyn Chat + '_>> {
+        Ok(Box::new(self.session(cfg)?))
+    }
+}
+
+impl Chat for Session<'_> {
+    fn pin(&mut self, user_start: &str) {
+        Session::pin(self, user_start);
+    }
+
+    fn generate(
+        &mut self,
+        cfg: &Config,
+        system: &str,
+        user: &str,
+        grammar: Option<&str>,
+        mut out: &mut dyn Write,
+    ) -> Result<Stats> {
+        Session::generate(self, cfg, system, user, grammar, &mut out)
     }
 }
 
@@ -459,6 +508,14 @@ impl Session<'_> {
             self.ctx.decode(&mut batch)?;
         }
         writeln!(out)?;
+        // Для тестів без моделі: повні відповіді справжнього прогону.
+        if let Some(path) = std::env::var_os("AGENT_RECORD") {
+            let answer: Vec<u8> = produced
+                .iter()
+                .flat_map(|&token| vocab.token_to_piece(token, false, None))
+                .collect();
+            record(path.as_ref(), &String::from_utf8_lossy(&answer))?;
+        }
         Ok(Stats {
             prompt_tokens: tokens.len(),
             reused_tokens: reused,
@@ -468,6 +525,17 @@ impl Session<'_> {
             sample_time,
         })
     }
+}
+
+/// Дописує відповідь рядком `{"answer": "..."}`.
+fn record(path: &std::path::Path, answer: &str) -> Result<()> {
+    let mut file = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("не вдалося відкрити {}", path.display()))?;
+    writeln!(file, "{}", serde_json::json!({ "answer": answer }))?;
+    Ok(())
 }
 
 #[cfg(test)]

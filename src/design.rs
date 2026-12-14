@@ -1,7 +1,7 @@
 //! DESIGN, між `build` і `task`: завдання з `AGENT.md` ділиться на кроки-функції за справжнім
 //! API залежностей. Модель обирає, які методи з карток викликає кожна функція (граматика
 //! пускає лише їх), а код дописує їхні сигнатури в текст кроку. `task` потім виконує по одному.
-use crate::{agent, api, config::Config, flow, llm::Engine};
+use crate::{agent, api, config::Config, flow, llm::Model, steps};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -18,7 +18,8 @@ const MAX_EXTRA_TYPES: usize = 2;
 /// Англійською, як і решта промптів: так менше токенів.
 const SYSTEM: &str = r#"You are a Rust engineer designing a small program from a task and the REAL API of its crates (cards below). Do not write code. Reply with ONE JSON object, text values short and in Ukrainian:
 {"steps":[{"goal":"...","uses":["Type::method"],"test":"..."}]}
-2-4 steps done one after another, bottom-up: every step is ONE small function. goal: its exact Rust signature, then in a few words what it does; helpers take and return std types where possible. uses: library methods and fields from the API cards that this function calls (only names from the cards, [] if none). test: an input built by the test itself and the exact expected result of THIS function alone. Early steps are helpers that need nothing later; the last step is the function the task names, built from the helpers. No step for main, tests or dependencies."#;
+2-4 steps done one after another, bottom-up: every step is ONE small function. goal: starts with its exact Rust signature (fn name(args) -> Type), then in a few words what it does; helpers take and return std types where possible. uses: library methods and fields from the API cards that this function calls (only names from the cards, [] if none). test: an input built by the test itself and the exact expected result of THIS function alone. Early steps are helpers that need nothing later; the last step is the function the task names, built from the helpers. No step for main, tests or dependencies. Use small structs with owned fields (String, u32) instead of tuples, and slices of values (&[Item]), never &[&Item]. The test calls only this function and checks what it returns.
+Example for another task (word counter): {"steps":[{"goal":"fn count_words(text: &str) -> usize: рахує слова","uses":[],"test":"count_words(\"a b\") == 2"},{"goal":"fn longest(text: &str) -> Option<String>: найдовше слово","uses":[],"test":"longest(\"aa b\") == Some(\"aa\".to_string())"}]}"#;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +52,16 @@ fn grammar(names: &[String]) -> String {
         .collect::<Vec<_>>()
         .join("\n")
         + "\n"
+}
+
+/// Крок для `main` модель не складає (промпт забороняє), а без нього програма нічого не друкує.
+const MAIN_NOTE: &str =
+    " Також: main бере аргументи командного рядка, виконує для них ці функції й друкує результат.";
+
+/// Завдання передає аргументи командного рядка, тож останній крок має ще й з'єднати все в `main`.
+fn wants_main(brief: &str) -> bool {
+    let brief = brief.to_lowercase();
+    brief.contains("аргумент") || brief.contains("командного рядка")
 }
 
 /// Назва й рядок сигнатури кожного методу, поля чи методу трейта з карток.
@@ -231,7 +242,7 @@ fn render(draft: &Draft, items: &[(String, String)]) -> Result<String> {
 
 /// Записує кроки в `AGENT.md` лише після згоди. `false` означає відмову.
 pub fn run(
-    engine: &Engine,
+    engine: &dyn Model,
     cfg: &Config,
     root: &Path,
     confirm: &mut dyn FnMut(&str) -> bool,
@@ -261,13 +272,39 @@ pub fn run(
     let items = api_items(&cards);
     let names: Vec<String> = items.iter().map(|(name, _)| name.clone()).collect();
 
-    let user = format!("{brief}\n\n{cards}");
-    let mut raw = Vec::new();
-    engine
-        .session(cfg)?
-        .generate(cfg, SYSTEM, &user, Some(&grammar(&names)), &mut raw)?;
-    let draft: Draft = serde_json::from_slice(&raw)
-        .context("кроки неповні або хибні (можливо, перевищено max_tokens)")?;
+    let grammar = grammar(&names);
+    let generate = |note: &str| -> Result<Draft> {
+        let user = format!("{brief}\n\n{cards}{note}");
+        let mut raw = Vec::new();
+        engine
+            .chat(cfg)?
+            .generate(cfg, SYSTEM, &user, Some(&grammar), &mut raw)?;
+        let mut draft: Draft = serde_json::from_slice(&raw)
+            .context("кроки неповні або хибні (можливо, перевищено max_tokens)")?;
+        for step in &mut draft.steps {
+            steps::trim_stray(&mut step.goal);
+            steps::trim_stray(&mut step.test);
+        }
+        Ok(draft)
+    };
+    let mut draft = generate("")?;
+    // Обірваний тест чи ціль нічого не перевіряє: кроки складаються знову з підказкою.
+    for _ in 0..steps::MAX_RETRIES {
+        let broken = steps::broken(draft.steps.iter().map(|s| (&*s.goal, &*s.test)));
+        if broken.is_empty() {
+            break;
+        }
+        eprintln!("кроки з обірваним текстом: {}, складаю знову", broken.len());
+        draft = generate(&steps::retry_note(&broken))?;
+    }
+    for step in &mut draft.steps {
+        steps::mend(&mut step.test);
+    }
+    if wants_main(&brief)
+        && let Some(last) = draft.steps.last_mut()
+    {
+        last.goal.push_str(MAIN_NOTE);
+    }
     let new = replace_steps(&text, &render(&draft, &items)?);
     let patch = agent::diff("AGENT.md", &text, &new);
     if !confirm(&format!("{patch}\nЗаписати кроки в {}?", file.display())) {
@@ -347,6 +384,13 @@ mod tests {
         assert!(parsed[0].1.contains("Використай з API: pub fn cell"));
         assert!(!parsed[1].1.contains("Використай"));
         assert_eq!(before_steps(old), "# AGENT.md\n\n## Завдання\nt");
+    }
+
+    #[test]
+    fn last_step_gets_main_when_task_has_arguments() {
+        assert!(wants_main("команди з аргументів командного рядка"));
+        assert!(wants_main("Читає Командного Рядка"));
+        assert!(!wants_main("лише функція суми"));
     }
 
     #[test]

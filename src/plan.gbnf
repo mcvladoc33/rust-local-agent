@@ -1,6 +1,7 @@
 root ::= "{" ws "\"files\":" ws files "," ws "\"steps\":" ws steps "," ws "\"crates\":" ws crates "," ws "\"criteria\":" ws list ws "}"
 steps ::= "[" ws step ("," ws step){0,4} ws "]"
-step ::= "{" ws "\"goal\":" ws long "," ws "\"test\":" ws long ws "}"
+step ::= "{" ws "\"goal\":" ws goal "," ws "\"test\":" ws long ws "}"
+goal ::= "\"fn " char{1,236} "\""
 long ::= "\"" char{1,240} "\""
 files ::= "[" ws file ("," ws file){0,7} ws "]"
 file ::= "{" ws "\"path\":" ws path "," ws "\"purpose\":" ws text ws "}"

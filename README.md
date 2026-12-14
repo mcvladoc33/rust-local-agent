@@ -47,6 +47,7 @@
 
     cargo run --release -- plan testing_agent\wc "CLI для підрахунку слів"
     cargo run --release -- build testing_agent\wc
+    cargo run --release -- design testing_agent\wc
     cargo run --release -- chat
     cargo run --release -- task testing_agent\demo "додай функцію суми з тестом"
     cargo run --release -- task testing_agent\wc
@@ -84,7 +85,7 @@
 ### Безпека `task`
 - Кожен запис файлу показується як diff і потребує `y`. Кожен запуск `cargo check/test` теж.
 - Шляхи поза проєктом (`..`, абсолютні, символічні посилання назовні) заборонені.
-- `#[allow(...)]` у новому коді відхиляється; `done` заборонений, доки `test` не пройшов без попереджень.
+- `#[allow(...)]` у новому коді відхиляється; `done` заборонений, доки `test` не пройшов без попереджень і кожну нову чи змінену функцію (крім `main`) не викликає тест.
 - Наявний файл можна змінювати лише після `read_file`; код, що вперше звертається до зовнішнього крейта, приймається лише після `docs` для нього.
 - `--yes` схвалює без питань зміни в `.rs` (крім `build.rs`) і `cargo check/test`; diff однаково друкується. Модель тоді запускає власний код на твоїй машині без перегляду: вмикай лише для тестових проєктів. `Cargo.toml` та інші файли питаються завжди.
 - Після `done` агент пропонує `cargo run` (аргументи з `--run`, шляхи відносно теки проєкту) і друкує звіт: кроки, змінені файли, кількість тестів, вивід програми. `--yes` запуск не схвалює.
@@ -114,3 +115,36 @@
     cargo test --test vocab -- --ignored
 
 На Linux: `AGENT_VOCAB_DIR=<тека> cargo test --test vocab -- --ignored`.
+
+### Тести без моделі
+`tests/scripted.rs` підставляє замість моделі готові відповіді; файли, `cargo` і правила агента
+справжні. Входять у звичайний `cargo test`, крім відтворення записаного прогону:
+
+    cargo test --test scripted -- --include-ignored
+
+Ці тести перевіряють код агента, а не якість моделі: промпти на результат не впливають.
+Після зміни промптів чи моделі потрібен справжній прогін.
+
+**Свій сценарій** це список відповідей: `Script::new(&[write(код), replace(було, стало), done()])`.
+Заглушка відхиляє інструмент, заборонений граматикою на цьому кроці.
+
+**Запис справжнього прогону.** `AGENT_RECORD=<файл>` дописує повну відповідь моделі рядком JSON,
+по окремому файлу на етап (PowerShell):
+
+    mkdir tests\fixtures\my
+    $task = "... Лише стандартна бібліотека, з тестами"
+    $env:AGENT_RECORD = "tests\fixtures\my\plan.jsonl"
+    cargo run --release -- plan testing_agent\my $task
+    cargo run --release -- build testing_agent\my
+    $env:AGENT_RECORD = "tests\fixtures\my\design.jsonl"
+    cargo run --release -- design testing_agent\my
+    $env:AGENT_RECORD = "tests\fixtures\my\task.jsonl"
+    cargo run --release -- task --yes --run hello testing_agent\my
+    Remove-Item Env:AGENT_RECORD
+
+Далі додай тест за зразком `replays_recorded_run`: завдання, аргументи `--run` і тека фікстур
+(зараз `vowels` у функції `recorded`) мають збігатися із записом.
+
+- Тека тестового проєкту й `.jsonl` перед записом мають бути порожні: відповіді дописуються в кінець.
+- `<тека>/AGENT.md` між етапами не правити, інакше відтворення розійдеться із записом.
+- Бери задачу без зовнішніх крейтів («Лише стандартна бібліотека»): тоді відтворення не ходить у мережу.

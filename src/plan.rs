@@ -1,5 +1,5 @@
 //! Режим PLAN: модель заповнює структуру, а повноту й шляхи перевіряє код.
-use crate::{agent, config::Config, llm::Engine, registry, tools};
+use crate::{agent, config::Config, llm::Model, registry, steps, tools};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{collections::HashSet, fmt, fs, io::Write, path::Path};
@@ -16,8 +16,10 @@ const TEST_CRITERION: &str = "cargo test проходить без попере�
 /// Англійською, як і `SYSTEM` агента: так менше токенів.
 pub const SYSTEM: &str = r#"You are a Rust engineer planning a task. Do not write code. Reply with ONE JSON object, text values short and in Ukrainian:
 {"files":[{"path":"src/main.rs","purpose":"..."}],"steps":[{"goal":"...","test":"..."}],"crates":[{"name":"...","reason":"..."}],"criteria":["..."]}
-files: files to create or change. steps: 2-4 steps done one after another; each adds ONE small function or ONE new behaviour on top of the previous one and is checked by its own unit test. goal: the function signature and what must work, not which library calls to use. test: an input and the exact expected result. Start with the smallest helper that needs no later step. No separate step for main, tests or dependencies. crates: only names from the CRATES list that are really needed, [] if std is enough; async code also needs a runtime crate. criteria: checkable conditions that mean the task is done.
-A small task is ONE file src/main.rs with its tests inside (#[cfg(test)] mod tests); never plan files in tests/. Do not plan Cargo.toml or dependency steps: tools create the project."#;
+files: files to create or change. steps: 2-4 steps done one after another; each adds ONE small function or ONE new behaviour on top of the previous one and is checked by its own unit test. goal: starts with the function signature (fn name(args) -> Type), then what must work, not which library calls to use. test: an input and the exact expected result. Start with the smallest helper that needs no later step. No separate step for main, tests or dependencies. crates: only names from the CRATES list that are really needed, [] if std is enough; async code also needs a runtime crate. criteria: checkable conditions that mean the task is done.
+A small task is ONE file src/main.rs with its tests inside (#[cfg(test)] mod tests); never plan files in tests/. Do not plan Cargo.toml or dependency steps: tools create the project.
+Use small structs with owned fields (String, u32) instead of tuples, and slices of values (&[Item]), never &[&Item].
+Example for another task (word counter): {"steps":[{"goal":"fn count_words(text: &str) -> usize: рахує слова","test":"count_words(\"a b\") == 2"},{"goal":"fn longest(text: &str) -> Option<String>: найдовше слово","test":"longest(\"aa b\") == Some(\"aa\".to_string())"}]}"#;
 
 /// Постачаються з компілятором, тож залежностями не є.
 const BUILTIN: [&str; 4] = ["std", "core", "alloc", "proc_macro"];
@@ -67,6 +69,29 @@ struct Queries {
     queries: Vec<String>,
 }
 
+/// Завдання прямо забороняє крейти: тоді пошук лише витрачає час і токени.
+fn std_only(task: &str) -> bool {
+    let task = task.to_lowercase();
+    [
+        "лише стандартн",
+        "тільки стандартн",
+        "без крейтів",
+        "без зовнішніх крейтів",
+        "без зовнішніх залежностей",
+        "std only",
+        "only std",
+    ]
+    .iter()
+    .any(|phrase| task.contains(phrase))
+}
+
+fn trim_steps(steps: &mut [PlanStep]) {
+    for step in steps {
+        steps::trim_stray(&mut step.goal);
+        steps::trim_stray(&mut step.test);
+    }
+}
+
 /// Граматика плану, де назвою крейта може бути лише одна зі знайдених.
 /// Назви вже перевірені в `registry::parse_search`.
 pub fn grammar(names: &[&str]) -> String {
@@ -88,9 +113,10 @@ pub fn grammar(names: &[&str]) -> String {
 }
 
 /// Два запити до моделі: що шукати, а потім план із крейтами з результатів пошуку.
-pub fn run(engine: &Engine, cfg: &Config, task: &str, draft: &mut impl Write) -> Result<Plan> {
+/// Якщо завдання обмежене стандартною бібліотекою, перший запит пропускається.
+pub fn run(engine: &dyn Model, cfg: &Config, task: &str, draft: &mut impl Write) -> Result<Plan> {
     let facts = tools::toolchain_facts()?;
-    let mut session = engine.session(cfg)?;
+    let mut session = engine.chat(cfg)?;
     let mut ask = |system: &str, user: &str, grammar: &str| -> Result<String> {
         let mut raw = Vec::new();
         let system = format!("{system}\n\nФАКТИ:\n{facts}");
@@ -100,9 +126,14 @@ pub fn run(engine: &Engine, cfg: &Config, task: &str, draft: &mut impl Write) ->
         Ok(String::from_utf8_lossy(&raw).into_owned())
     };
 
-    let raw = ask(QUERY_SYSTEM, task, QUERY_GRAMMAR)?;
-    let queries: Queries =
-        serde_json::from_str(raw.trim()).context("модель не дала пошукових запитів")?;
+    let queries = if std_only(task) {
+        Queries {
+            queries: Vec::new(),
+        }
+    } else {
+        let raw = ask(QUERY_SYSTEM, task, QUERY_GRAMMAR)?;
+        serde_json::from_str(raw.trim()).context("модель не дала пошукових запитів")?
+    };
 
     let mut found: Vec<registry::Found> = Vec::new();
     for query in &queries.queries {
@@ -128,8 +159,28 @@ pub fn run(engine: &Engine, cfg: &Config, task: &str, draft: &mut impl Write) ->
     for f in &found {
         user.push_str(&format!("\n{} {}: {}", f.name, f.version, f.description));
     }
-    let raw = ask(SYSTEM, &user, &grammar(&names))?;
+    let grammar = grammar(&names);
+    let raw = ask(SYSTEM, &user, &grammar)?;
     let mut plan = Plan::parse(&raw, &names)?;
+    trim_steps(&mut plan.steps);
+    // Обірваний тест чи ціль нічого не перевіряє: кроки складаються знову з підказкою.
+    for _ in 0..steps::MAX_RETRIES {
+        let broken = steps::broken(plan.steps.iter().map(|s| (&*s.goal, &*s.test)));
+        if broken.is_empty() {
+            break;
+        }
+        eprintln!("кроки з обірваним текстом: {}, складаю знову", broken.len());
+        let again = ask(
+            SYSTEM,
+            &format!("{user}{}", steps::retry_note(&broken)),
+            &grammar,
+        )?;
+        plan = Plan::parse(&again, &names)?;
+        trim_steps(&mut plan.steps);
+    }
+    for step in &mut plan.steps {
+        steps::mend(&mut step.test);
+    }
     for dep in &mut plan.crates {
         dep.version = registry::latest_version(&dep.name)?;
     }
@@ -442,6 +493,14 @@ mod tests {
         let dep = r#"{"name":"made-up","reason":"a"}"#;
         let text = json(FILE, r#""a""#, dep, r#""b""#);
         assert!(Plan::parse(&text, &["clap"]).is_err());
+    }
+
+    #[test]
+    fn std_only_task_needs_no_search() {
+        assert!(std_only("склад. Лише стандартна бібліотека, з тестами"));
+        assert!(std_only("CLI без крейтів"));
+        assert!(!std_only("HTTP-клієнт на reqwest"));
+        assert!(!std_only("порівняй зі стандартним виводом"));
     }
 
     #[test]

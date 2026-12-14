@@ -30,7 +30,7 @@ impl Phase {
 }
 
 /// Ключ шляху: `./src/a.rs` і `src/a.rs` це один файл.
-fn key(path: &str) -> String {
+pub(crate) fn key(path: &str) -> String {
     Path::new(path)
         .components()
         .filter_map(|c| match c {
@@ -110,6 +110,8 @@ pub struct Flow {
     replace_blocked: bool,
     /// Записи без змін після останнього справжнього запису.
     pub unchanged: usize,
+    /// Обірвані відповіді поспіль (`max_tokens`).
+    pub truncated: usize,
     /// Файли, прочитані після останнього запису: повторне читання нічого не дасть.
     fresh_reads: HashSet<String>,
     /// Модель повторила `read_file`: прибрати його з вибору до наступного запису.
@@ -133,6 +135,7 @@ impl Default for Flow {
             edit_only: 0,
             replace_blocked: false,
             unchanged: 0,
+            truncated: 0,
             fresh_reads: HashSet::new(),
             read_blocked: false,
             run_failed: false,
@@ -228,6 +231,20 @@ impl Flow {
         } else {
             self.force_edit();
         }
+    }
+
+    /// Відповідь не вмістилась у `max_tokens`. Та сама генерація обірветься знову,
+    /// тож, якщо є що правити, далі лише коротка точкова правка.
+    pub fn on_truncated(&mut self, can_edit: bool) {
+        self.truncated += 1;
+        if can_edit {
+            self.force_edit();
+        }
+    }
+
+    /// Повна відповідь перериває низку обірваних.
+    pub fn on_complete(&mut self) {
+        self.truncated = 0;
     }
 
     pub fn replace_blocked(&self) -> bool {
@@ -483,6 +500,18 @@ mod tests {
         flow.force_edit();
         flow.on_write("a.rs");
         assert!(!flow.take_edit_only());
+    }
+
+    #[test]
+    fn truncated_answer_forces_a_short_edit() {
+        let mut flow = Flow::default();
+        flow.on_truncated(false);
+        assert!(!flow.take_edit_only());
+        flow.on_truncated(true);
+        assert_eq!(flow.truncated, 2);
+        assert!(flow.take_edit_only());
+        flow.on_complete();
+        assert_eq!(flow.truncated, 0);
     }
 
     #[test]
