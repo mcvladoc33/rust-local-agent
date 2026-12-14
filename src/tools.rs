@@ -4,6 +4,7 @@ use std::{
     io::{Read, Seek},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 use wait_timeout::ChildExt;
@@ -47,10 +48,13 @@ pub struct Outcome {
 
 /// Вивід іде у файл, щоб довгий лог не заблокував процес.
 pub fn cargo(dir: &Path, args: &[&str], timeout: Duration) -> Result<Outcome> {
+    // Паралельні виклики можуть отримати однаковий час (Windows: os error 80), тому є лічильник.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let log_path = std::env::temp_dir().join(format!(
-        "agent-{}-{}.log",
+        "agent-{}-{}-{}.log",
         std::process::id(),
-        std::time::UNIX_EPOCH.elapsed()?.as_nanos()
+        std::time::UNIX_EPOCH.elapsed()?.as_nanos(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let mut file = fs::File::options()
         .read(true)

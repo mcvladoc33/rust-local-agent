@@ -73,9 +73,30 @@ pub fn trim_stray(text: &mut String) {
 
 /// Сигнатури, на яких мала модель плутається: кортежі й вкладені посилання замість власного типу.
 pub fn awkward(goal: &str) -> bool {
-    ["&[&", "&[ &", "Vec<&", "<(", "[(", "(&("]
+    let nested = ["&[&", "&[ &", "Vec<&", "<(", "[(", "(&("]
         .iter()
-        .any(|part| goal.contains(part))
+        .any(|part| goal.contains(part));
+    // Кортеж у результаті (`-> (usize, usize)`); `-> ()` це не кортеж.
+    let tuple_result = goal
+        .match_indices("-> (")
+        .any(|(at, found)| !goal[at + found.len()..].starts_with(')'));
+    // Кортеж у параметрі: лише до `->`, далі йде опис, у якому дужки можливі.
+    let tuple_param = goal.split("->").next().unwrap_or_default().contains(": (");
+    nested || tuple_result || tuple_param
+}
+
+/// Крок про саму `fn main`, а не допоміжна функція, що лише згадує `main`. Його тест
+/// (`main() == 0`) виконати не можна, а `main` пишеться на останньому кроці.
+pub fn about_main(goal: &str) -> bool {
+    let text = goal.replace("main.rs", "");
+    let words: Vec<&str> = text
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    match words.first() {
+        Some(&"fn") => words.get(1) == Some(&"main"),
+        _ => words.contains(&"main"),
+    }
 }
 
 /// Кроки (ціль, тест), які треба скласти знову: номер від 1 і причина.
@@ -151,6 +172,18 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_main_steps() {
+        assert!(about_main("fn main() -> !: запитує аргументи"));
+        assert!(about_main("fn  main(): друкує"));
+        assert!(about_main("У main надрукувати меню"));
+        assert!(!about_main("fn a() у src/main.rs"));
+        assert!(!about_main(
+            "fn parse(args: &[String]) -> Vec<String>: аргументи для main"
+        ));
+        assert!(!about_main("fn domain() -> u8"));
+    }
+
+    #[test]
     fn trims_only_stray_closers() {
         let trimmed = |text: &str| {
             let mut text = text.to_owned();
@@ -182,6 +215,15 @@ mod tests {
             awkward("fn p(items: &[&Item]) -> String")
                 && !awkward("fn p(items: &[Item]) -> String")
         );
+        // З прогону `vowels`: кортеж у результаті пройшов повз перевірку.
+        assert!(awkward(
+            "fn analyze(text: &str) -> (usize, usize): голосні й приголосні"
+        ));
+        assert!(awkward("fn area(point: (u32, u32)) -> u32: площа"));
+        assert!(!awkward("fn run() -> (): друкує"));
+        assert!(!awkward(
+            "fn count(text: &str) -> usize: рахує (a, b) окремо"
+        ));
         let mut test = "b(&mut vec!".to_owned();
         assert!(mend(&mut test) && test == GENERIC_TEST);
         let mut fine = "b() == 1".to_owned();

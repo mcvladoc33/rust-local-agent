@@ -256,23 +256,11 @@ impl<W: Write> Write for Tee<'_, W> {
 }
 
 /// Окремий крок для `main` модель планує всупереч промпту, а `main` пишеться вже на
-/// першому кроці: такий крок нічого не змінює й не закривається. Вимога переходить у попередній.
-fn merge_main_steps(steps: &mut Vec<PlanStep>) {
-    let about_main = |goal: &str| {
-        goal.replace("main.rs", "")
-            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .any(|word| word == "main")
-    };
-    let mut kept: Vec<PlanStep> = Vec::new();
-    for step in steps.drain(..) {
-        match kept.last_mut() {
-            Some(previous) if about_main(&step.goal) => {
-                previous.goal = format!("{} Також: {}", previous.goal, step.goal);
-            }
-            _ => kept.push(step),
-        }
-    }
-    *steps = kept;
+/// першому кроці: такий крок нічого не змінює й не закривається. Він відкидається;
+/// вимогу до `main` додає `design` (`wants_main`) за аргументами в завданні.
+/// Крок з `fn` відкидається лише коли це сама `fn main`: допоміжна функція «для main» лишається.
+fn drop_main_steps(list: &mut Vec<PlanStep>) {
+    list.retain(|step| !steps::about_main(&step.goal));
 }
 
 impl Plan {
@@ -309,7 +297,11 @@ impl Plan {
             !plan.steps.is_empty() && plan.steps.iter().all(complete),
             "у плані немає кроків із тестами"
         );
-        merge_main_steps(&mut plan.steps);
+        drop_main_steps(&mut plan.steps);
+        ensure!(
+            !plan.steps.is_empty(),
+            "у плані лише крок для main: потрібна хоча б одна функція з тестом"
+        );
         ensure!(filled(&plan.criteria), "у плані немає критеріїв готовності");
 
         // `-` і `_` у назвах крейтів cargo вважає однаковими.
@@ -478,14 +470,19 @@ mod tests {
     }
 
     #[test]
-    fn main_step_joins_the_previous_one() {
-        let goals = r#""fn a() у src/main.rs","У main надрукувати меню""#;
+    fn main_step_is_dropped() {
+        let goals =
+            r#""fn a() у src/main.rs","fn main() -> !: друкує меню","У main надрукувати меню""#;
         let plan = Plan::parse(&json(FILE, goals, "", r#""b""#), &[]).unwrap();
         assert_eq!(plan.steps.len(), 1);
-        assert_eq!(
-            plan.steps[0].goal,
-            "fn a() у src/main.rs Також: У main надрукувати меню"
-        );
+        assert_eq!(plan.steps[0].goal, "fn a() у src/main.rs");
+        // Допоміжна функція, що лише згадує `main`, лишається.
+        let helper = r#""fn parse(args: &[String]) -> Vec<String>: аргументи для main""#;
+        let plan = Plan::parse(&json(FILE, helper, "", r#""b""#), &[]).unwrap();
+        assert_eq!(plan.steps.len(), 1);
+        // Якщо крім `main` кроків немає, плану немає.
+        let only = r#""fn main() -> !: друкує меню""#;
+        assert!(Plan::parse(&json(FILE, only, "", r#""b""#), &[]).is_err());
     }
 
     #[test]

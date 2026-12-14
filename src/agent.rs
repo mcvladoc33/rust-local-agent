@@ -6,7 +6,7 @@ use crate::{
     flow::{self, Flow},
     llm::Model,
     plan::PlanStep,
-    tools,
+    samples, tools,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -33,6 +33,8 @@ const MAX_UNCHANGED: usize = 3;
 const MAX_TRUNCATED: usize = 3;
 /// Програма тричі не запустилась після `done`: модель не знає, як виправити.
 const MAX_FAILED_RUNS: usize = 3;
+/// Стільки різних версій коду з тим самим `left`/`right` означають, що хибним може бути тест.
+const MAX_SAME_ASSERT: usize = 3;
 /// Програма, що чекає чи крутиться в циклі, не повинна тримати звіт чверть години.
 const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_RUN_CHARS: usize = 1500;
@@ -319,6 +321,10 @@ pub struct Session<'a> {
     /// Вміст `.rs` у `src` до першого запису: з ним порівнюються змінені функції.
     originals: BTreeMap<String, String>,
     tests_passed: usize,
+    /// Впалі `assert_eq!` (тест, left, right) і версії коду, на яких вони повторились.
+    failing: BTreeMap<(String, String, String), BTreeSet<String>>,
+    /// Пояснення для людини, коли очікування тесту схоже на хибне.
+    doubtful: Option<String>,
     /// Крок із «## Кроки»: `done` без жодної зміни означав би, що його пропущено.
     require_change: bool,
     /// Проміжний крок: функцію викличе лише наступний, тож `dead_code` не блокує `done`.
@@ -334,6 +340,8 @@ impl<'a> Session<'a> {
             changed: BTreeSet::new(),
             originals: BTreeMap::new(),
             tests_passed: 0,
+            failing: BTreeMap::new(),
+            doubtful: None,
             require_change: false,
             helper: false,
         }
@@ -725,6 +733,28 @@ impl Session<'_> {
         ))
     }
 
+    /// Модель переписує правильну функцію під хибне очікування, доки не вичерпає кроки, а
+    /// розбиття кроку переносить ту саму помилку далі. Розсудити тут може лише людина.
+    fn watch_asserts(&mut self, passed: bool, log: &str) {
+        if passed {
+            self.failing.clear();
+            return;
+        }
+        let mut sources = Vec::new();
+        rust_sources(&self.root.join("src"), &mut sources);
+        let code = sources.concat();
+        for key in failed_asserts(log) {
+            let versions = self.failing.entry(key.clone()).or_default();
+            versions.insert(code.clone());
+            if versions.len() >= MAX_SAME_ASSERT {
+                let (test, left, right) = key;
+                self.doubtful = Some(format!(
+                    "тест {test} на {MAX_SAME_ASSERT} різних версіях коду отримав {left} замість {right}. Перевір очікуване значення: якщо воно хибне, виправ його в «## Кроки» AGENT.md і в самому тесті, потім запусти task знову"
+                ));
+            }
+        }
+    }
+
     fn build(&mut self, args: &[&str]) -> Result<String> {
         // Збірка й тести виконують код проєкту та залежностей.
         ensure!(
@@ -755,6 +785,7 @@ impl Session<'_> {
         }
         if args[0] == "test" {
             self.tests_passed = passed_tests(&out.log);
+            self.watch_asserts(out.success, &out.log);
         }
         // По одній помилці: наступні часто є наслідком першої, а контекст малий.
         let errors = if out.success {
@@ -937,6 +968,25 @@ fn panic_location(log: &str) -> Option<(String, usize)> {
     let mut parts = at.split(':');
     let file = parts.next()?.replace('\\', "/");
     Some((file, parts.next()?.parse().ok()?))
+}
+
+/// Впалі `assert_eq!`: назва тесту, `left` і `right`.
+fn failed_asserts(log: &str) -> Vec<(String, String, String)> {
+    let mut found = Vec::new();
+    let (mut test, mut left) = (None, None);
+    for line in log.lines() {
+        if let Some(rest) = line.strip_prefix("thread '") {
+            test = rest.split_once('\'').map(|(name, _)| name);
+            left = None;
+        } else if let Some(value) = line.trim_start().strip_prefix("left: ") {
+            left = Some(value);
+        } else if let Some(right) = line.trim_start().strip_prefix("right: ")
+            && let (Some(name), Some(value)) = (test, left.take())
+        {
+            found.push((name.to_owned(), value.to_owned(), right.to_owned()));
+        }
+    }
+    found
 }
 
 /// Назва, файл і рядок із першого `warning: function `x` is never used`.
@@ -1225,7 +1275,9 @@ pub fn run(
 ) -> Result<String> {
     let (header, steps) = split_steps(task);
     if steps.is_empty() {
-        return run_part(engine, cfg, root, task, confirm, run_args, false);
+        let summary = run_part(engine, cfg, root, task, confirm, run_args, false)?;
+        let checked = verify_samples(root, task, confirm, run_args, &summary);
+        return Ok(format!("{summary}{checked}"));
     }
     let total = steps.len();
     let mut last = "усі кроки вже позначені [x]".to_owned();
@@ -1262,7 +1314,48 @@ pub fn run(
         })?;
         eprintln!("=== крок завдання {number}/{total} готовий ===");
     }
-    Ok(last)
+    let checked = verify_samples(root, task, confirm, run_args, &last);
+    Ok(format!("{last}{checked}"))
+}
+
+/// Приклади людини (`samples`): програма запускається з кожним входом (після згоди, `--yes` її
+/// не дає), у виводі шукаються очікувані слова. Лише повідомлення в звіті, не відмова:
+/// слова виводу модель обирає сама.
+/// Якщо `--run` дорівнює входу прикладу, звіт уже містить вивід цього запуску: вдруге не питаємо.
+fn verify_samples(
+    root: &Path,
+    task: &str,
+    confirm: &mut dyn FnMut(&str) -> bool,
+    run_args: &[String],
+    report: &str,
+) -> String {
+    let given = samples::parse(task);
+    if given.is_empty() {
+        return String::new();
+    }
+    let mut session = Session::new(root.to_owned(), confirm);
+    let mut lines = Vec::new();
+    for sample in &given {
+        let same_run = run_args == std::slice::from_ref(&sample.input);
+        let text = match report.rfind("запуск `") {
+            Some(at) if same_run => report[at..].to_owned(),
+            _ => session.run_program(std::slice::from_ref(&sample.input)).1,
+        };
+        let first = text.lines().next().unwrap_or_default();
+        // Перший рядок це заголовок із входом, його слова не рахуються.
+        let output = text.split_once('\n').map_or("", |(_, rest)| rest);
+        let verdict = if !first.starts_with("запуск `") || first.contains("не вдався")
+        {
+            format!("не перевірено ({first})")
+        } else {
+            match samples::missing(sample, output) {
+                None => "збіглось".to_owned(),
+                Some(word) => format!("у виводі немає «{word}»"),
+            }
+        };
+        lines.push(format!("  «{}»: {verdict}", sample.input));
+    }
+    format!("\n\nПРИКЛАДИ:\n{}", lines.join("\n"))
 }
 
 /// Завдання без розділу кроків і самі кроки: `1. ...` або `- ...`, `[x]` означає готовий.
@@ -1635,6 +1728,10 @@ fn run_part(
                 }
             }
             _ => history.push(format!("ТИ: {shown}\nРЕЗУЛЬТАТ:\n{result}")),
+        }
+        // Не `Stalled`: розбиття кроку з хибним очікуванням лише повторило б його.
+        if let Some(problem) = session.doubtful.take() {
+            bail!(problem);
         }
         if session.flow.unchanged >= MAX_UNCHANGED {
             return Err(Stalled {

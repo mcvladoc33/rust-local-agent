@@ -125,11 +125,15 @@ impl Project {
 
     /// Запускає `task` із заготовленими відповідями; на всі запитання агента «так».
     fn task(&self, script: &Script) -> String {
+        self.task_with(script, "додай функцію суми з тестом")
+    }
+
+    fn task_with(&self, script: &Script, text: &str) -> String {
         let summary = agent::run(
             script,
             &Config::default(),
             &self.0,
-            "додай функцію суми з тестом",
+            text,
             &mut |_| true,
             &[],
         )
@@ -184,7 +188,11 @@ fn failed_test_allows_only_a_point_fix() {
     project.task(&script);
     assert_eq!(project.code(), GOOD);
     let requests = script.requests.borrow();
-    assert!(requests[1].user.contains("left: -1"), "{}", requests[1].user);
+    assert!(
+        requests[1].user.contains("left: -1"),
+        "{}",
+        requests[1].user
+    );
     assert_eq!(requests[1].allowed.trim(), "call ::= replace");
 }
 
@@ -199,8 +207,69 @@ fn truncated_answer_is_reported_and_recovered() {
     assert_eq!(requests[1].allowed.trim(), "call ::= replace");
 }
 
+/// Хибне очікування: код правильний, тест ні. Агент зупиняється й кличе людину,
+/// а не вичерпує кроки й не ділить крок.
+#[test]
+fn repeated_same_assert_stops_and_asks_to_check_the_expectation() {
+    let project = Project::new("doubtful");
+    let wrong = GOOD.replace("sum(2, 3), 5", "sum(2, 3), 6");
+    let script = Script::new(&[
+        write(&wrong),
+        replace("a + b", "b + a"),
+        replace("b + a", "a + b + 0"),
+    ]);
+    let error = agent::run(
+        &script,
+        &Config::default(),
+        &project.0,
+        "додай функцію суми з тестом",
+        &mut |_| true,
+        &[],
+    )
+    .unwrap_err();
+    assert!(script.answers.borrow().is_empty(), "лишились відповіді");
+    let message = format!("{error:#}");
+    assert!(message.contains("отримав 5 замість 6"), "{message}");
+}
+
+/// Приклади людини звіряються з виводом `cargo run`: `GOOD` друкує `5` на будь-який аргумент.
+#[test]
+fn human_examples_are_checked_against_program_output() {
+    let project = Project::new("samples");
+    let script = Script::new(&[write(GOOD), done()]);
+    let text = "додай суму [приклад: 2 3 => 5] [приклад: 2 3 => 6]";
+    let summary = project.task_with(&script, text);
+    assert!(summary.contains("ПРИКЛАДИ"), "{summary}");
+    assert!(summary.contains("«2 3»: збіглось"), "{summary}");
+    assert!(summary.contains("у виводі немає «6»"), "{summary}");
+}
+
+/// `--run` дорівнює входу прикладу: програма запускається один раз, звіт використовується для обох.
+#[test]
+fn example_equal_to_run_argument_is_not_run_twice() {
+    let project = Project::new("samples-once");
+    let script = Script::new(&[write(GOOD), done()]);
+    let runs = std::cell::Cell::new(0);
+    let summary = agent::run(
+        &script,
+        &Config::default(),
+        &project.0,
+        "додай суму [приклад: 2 3 => 5]",
+        &mut |question: &str| {
+            if question.contains("cargo run") {
+                runs.set(runs.get() + 1);
+            }
+            true
+        },
+        &["2 3".to_owned()],
+    )
+    .unwrap();
+    assert_eq!(runs.get(), 1, "{summary}");
+    assert!(summary.contains("«2 3»: збіглось"), "{summary}");
+}
+
 /// Завдання записаного прогону: має збігатися з тим, що передавалось у `plan`.
-const RECORDED_TASK: &str = "CLI, що рахує голосні та приголосні латинські літери в тексті з аргументу командного рядка, окрема функція для кожного підрахунку. Лише стандартна бібліотека, з тестами";
+const RECORDED_TASK: &str = "CLI, що рахує голосні та приголосні латинські літери в тексті з аргументу командного рядка, окрема функція для кожного підрахунку. Лише стандартна бібліотека, з тестами [приклад: Hello, World 123 => 3, 7]";
 
 /// Відповіді одного етапу з `tests/fixtures/vowels/<етап>.jsonl`.
 fn recorded(stage: &str) -> Script {
@@ -231,16 +300,38 @@ fn replays_recorded_run() {
     let script = recorded("plan");
     let draft = plan::run(&script, &cfg, RECORDED_TASK, &mut std::io::sink()).unwrap();
     assert!(plan::save(root, RECORDED_TASK, &draft, yes).unwrap());
-    assert!(script.answers.borrow().is_empty(), "plan: лишились відповіді");
+    assert!(
+        script.answers.borrow().is_empty(),
+        "plan: лишились відповіді"
+    );
 
     assert!(build::prepare(root, yes).unwrap());
 
     let script = recorded("design");
     assert!(design::run(&script, &cfg, root, yes).unwrap());
-    assert!(script.answers.borrow().is_empty(), "design: лишились відповіді");
+    assert!(
+        script.answers.borrow().is_empty(),
+        "design: лишились відповіді"
+    );
 
     let script = recorded("task");
     let task = fs::read_to_string(root.join("AGENT.md")).unwrap();
-    agent::run(&script, &cfg, root, task.trim(), yes, &["hello".to_owned()]).unwrap();
-    assert!(script.answers.borrow().is_empty(), "task: лишились відповіді");
+    let summary = agent::run(
+        &script,
+        &cfg,
+        root,
+        task.trim(),
+        yes,
+        &["Hello, World 123".to_owned()],
+    )
+    .unwrap();
+    assert!(
+        script.answers.borrow().is_empty(),
+        "task: лишились відповіді"
+    );
+    // Приклад людини збігся з виводом справжньої програми.
+    assert!(
+        summary.contains("«Hello, World 123»: збіглось"),
+        "{summary}"
+    );
 }

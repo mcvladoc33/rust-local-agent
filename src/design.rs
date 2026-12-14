@@ -1,7 +1,7 @@
 //! DESIGN, між `build` і `task`: завдання з `AGENT.md` ділиться на кроки-функції за справжнім
 //! API залежностей. Модель обирає, які методи з карток викликає кожна функція (граматика
 //! пускає лише їх), а код дописує їхні сигнатури в текст кроку. `task` потім виконує по одному.
-use crate::{agent, api, config::Config, flow, llm::Model, steps};
+use crate::{agent, api, config::Config, flow, llm::Model, samples, steps};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -18,7 +18,7 @@ const MAX_EXTRA_TYPES: usize = 2;
 /// Англійською, як і решта промптів: так менше токенів.
 const SYSTEM: &str = r#"You are a Rust engineer designing a small program from a task and the REAL API of its crates (cards below). Do not write code. Reply with ONE JSON object, text values short and in Ukrainian:
 {"steps":[{"goal":"...","uses":["Type::method"],"test":"..."}]}
-2-4 steps done one after another, bottom-up: every step is ONE small function. goal: starts with its exact Rust signature (fn name(args) -> Type), then in a few words what it does; helpers take and return std types where possible. uses: library methods and fields from the API cards that this function calls (only names from the cards, [] if none). test: an input built by the test itself and the exact expected result of THIS function alone. Early steps are helpers that need nothing later; the last step is the function the task names, built from the helpers. No step for main, tests or dependencies. Use small structs with owned fields (String, u32) instead of tuples, and slices of values (&[Item]), never &[&Item]. The test calls only this function and checks what it returns.
+1-4 steps done one after another, bottom-up: every step is ONE small function; a task that names a single function is ONE step. goal: starts with its exact Rust signature (fn name(args) -> Type), then in a few words what it does; helpers take and return std types where possible. uses: library methods and fields from the API cards that this function calls (only names from the cards, [] if none). test: an input built by the test itself and the exact expected result of THIS function alone. Early steps are helpers that need nothing later; the last step is the function the task names, built from the helpers. No step for main, tests or dependencies. Use small structs with owned fields (String, u32) instead of tuples, and slices of values (&[Item]), never &[&Item]. The test calls only this function and checks what it returns.
 Example for another task (word counter): {"steps":[{"goal":"fn count_words(text: &str) -> usize: рахує слова","uses":[],"test":"count_words(\"a b\") == 2"},{"goal":"fn longest(text: &str) -> Option<String>: найдовше слово","uses":[],"test":"longest(\"aa b\") == Some(\"aa\".to_string())"}]}"#;
 
 #[derive(Debug, Deserialize)]
@@ -297,6 +297,8 @@ pub fn run(
         eprintln!("кроки з обірваним текстом: {}, складаю знову", broken.len());
         draft = generate(&steps::retry_note(&broken))?;
     }
+    // `main` пишеться на останньому кроці (`wants_main`); окремий крок про нього не виконати.
+    draft.steps.retain(|step| !steps::about_main(&step.goal));
     for step in &mut draft.steps {
         steps::mend(&mut step.test);
     }
@@ -304,6 +306,13 @@ pub fn run(
         && let Some(last) = draft.steps.last_mut()
     {
         last.goal.push_str(MAIN_NOTE);
+    }
+    // Приклади «вхід → вихід» від людини: останній крок знає, що має надрукувати програма.
+    let given = samples::parse(&brief);
+    if !given.is_empty()
+        && let Some(last) = draft.steps.last_mut()
+    {
+        last.goal.push_str(&samples::note(&given));
     }
     let new = replace_steps(&text, &render(&draft, &items)?);
     let patch = agent::diff("AGENT.md", &text, &new);

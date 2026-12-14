@@ -9,6 +9,7 @@ pub mod flow;
 pub mod llm;
 pub mod plan;
 pub mod registry;
+pub mod samples;
 pub mod steps;
 pub mod templates;
 pub mod tools;
