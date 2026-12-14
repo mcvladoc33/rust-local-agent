@@ -76,16 +76,23 @@ fn grammar_and_turn_tokens() {
                     allowed
                 })
         };
-        let good = r#"{"files":[{"path":"src/main.rs","purpose":"вхід"}],"subtasks":["крок"],"crates":[],"criteria":["тести проходять"]}"#;
-        assert!(plan(good), "{file}");
+        let step = r#"{"goal":"fn f()","test":"f()"}"#;
+        let good = format!(
+            r#"{{"files":[{{"path":"src/main.rs","purpose":"вхід"}}],"steps":[{step}],"crates":[],"criteria":["тести проходять"]}}"#
+        );
+        assert!(plan(&good), "{file}");
         assert!(
             plan(&good.replace("[]", r#"[{"name":"clap","reason":"аргументи"}]"#)),
             "{file}"
         );
-        assert!(!plan(&good.replace(r#"["крок"]"#, "[]")), "{file}");
+        // Порожній список кроків заборонений.
+        assert!(!plan(&good.replace(&format!("[{step}]"), "[]")), "{file}");
+        // `goal` без префікса `fn ` заборонений граматикою.
+        assert!(!plan(&good.replace("fn f()", "крок")), "{file}");
         assert!(!plan(&good.replace("src/main.rs", "a b")), "{file}");
-        let nine = [r#""к""#; 9].join(",");
-        assert!(!plan(&good.replace(r#""крок""#, &nine)), "{file}");
+        // У `steps` дозволено від 1 до 5 елементів, тож 6 мають відхилятися.
+        let six = [step; 6].join(",");
+        assert!(!plan(&good.replace(step, &six)), "{file}");
         let other = r#"[{"name":"serde","reason":"a"}]"#;
         assert!(!plan(&good.replace("[]", other)), "{file}");
 
@@ -104,7 +111,7 @@ fn grammar_and_turn_tokens() {
                 })
         };
         let none = rust_local_agent::plan::grammar(&[]);
-        assert!(check(&none, good), "{file}");
+        assert!(check(&none, &good), "{file}");
         assert!(
             !check(
                 &none,
