@@ -2,6 +2,7 @@ pub mod agent;
 pub mod api;
 pub mod build;
 pub mod config;
+pub mod console;
 pub mod coverage;
 pub mod design;
 pub mod docs;

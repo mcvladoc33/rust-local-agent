@@ -2,6 +2,7 @@
 use crate::{
     api,
     config::Config,
+    console::{self, say},
     coverage, docs,
     flow::{self, Flow},
     llm::Model,
@@ -769,7 +770,7 @@ impl Session<'_> {
         let deps = flow::dependencies(&manifest);
         let crates: Vec<String> = deps.iter().map(|d| d.code.clone()).collect();
         let mut hint = docs::error_hints(&self.root, log, &crates)
-            .inspect_err(|error| eprintln!("увага, підказку з вихідників не додано: {error:#}"))
+            .inspect_err(|error| say!("увага, підказку з вихідників не додано: {error:#}"))
             .ok()
             .flatten()
             .unwrap_or_default();
@@ -1243,17 +1244,17 @@ fn with_examples(session: &mut Session, task: &str, pick: &mut Pick) -> String {
         }
         match crate_api(&session.root, &dep, task, pick) {
             Ok(Some(block)) => {
-                eprintln!("{block}");
+                say!("{block}");
                 session.flow.on_docs(&dep.package);
                 full = format!("{full}\n\n{block}");
                 continue;
             }
             Ok(None) => {}
-            Err(error) => eprintln!("увага, API {} не додано: {error:#}", dep.package),
+            Err(error) => say!("увага, API {} не додано: {error:#}", dep.package),
         }
         match docs::task_example(&session.root, &dep.package, task) {
             Ok(Some(example)) => {
-                eprintln!("{example}");
+                say!("{example}");
                 session.flow.on_docs(&dep.package);
                 full = format!("{full}\n\n{example}");
             }
@@ -1264,7 +1265,7 @@ fn with_examples(session: &mut Session, task: &str, pick: &mut Pick) -> String {
                     dep.package
                 );
             }
-            Err(error) => eprintln!("увага, приклад {} не додано: {error:#}", dep.package),
+            Err(error) => say!("увага, приклад {} не додано: {error:#}", dep.package),
         }
     }
     full
@@ -1405,7 +1406,7 @@ pub fn run(
             continue;
         }
         let number = index + 1;
-        eprintln!("\n=== крок завдання {number}/{total}: {step} ===");
+        say!("\n=== крок завдання {number}/{total}: {step} ===");
         let part = step_task(&header, &steps, index);
         // Запуск програми пропонується лише після останнього кроку.
         let mut answer = |question: &str| {
@@ -1427,7 +1428,7 @@ pub fn run(
         last = done.with_context(|| {
             format!("крок {number} з {total} не виконано; готові познач [x] у «## Кроки»")
         })?;
-        eprintln!("=== крок завдання {number}/{total} готовий ===");
+        say!("=== крок завдання {number}/{total} готовий ===");
     }
     let checked = verify_samples(root, task, confirm, run_args, &last);
     Ok(format!("{last}{checked}"))
@@ -1621,7 +1622,7 @@ fn recover(
         clip(code.trim_end(), MAX_CODE_IN_SPLIT),
         stall.last
     );
-    eprintln!("\nкрок завис ({}): ділю його на менші", stall.reason);
+    say!("\nкрок завис ({}): ділю його на менші", stall.reason);
     let mut raw = Vec::new();
     engine
         .chat(cfg)?
@@ -1635,7 +1636,7 @@ fn recover(
     // якщо вони всі на місці, крок виконано, а решта підкроків лише зламала б робочий код.
     let before = test_names(&code);
     for (k, part) in parts.iter().enumerate() {
-        eprintln!("\n--- підкрок {}/{}: {part} ---", k + 1, parts.len());
+        say!("\n--- підкрок {}/{}: {part} ---", k + 1, parts.len());
         let task = step_task(header, &all, index + k);
         last = run_part(env, &task, confirm, true, totals)
             .with_context(|| format!("підкрок {} з {} не виконано", k + 1, parts.len()))?;
@@ -1644,7 +1645,7 @@ fn recover(
             && !before.is_empty()
             && before.iter().all(|n| now.contains(&format!("fn {n}(")))
         {
-            eprintln!("тести завислого кроку тепер проходять: решту підкроків пропущено");
+            say!("тести завислого кроку тепер проходять: решту підкроків пропущено");
             break;
         }
     }
@@ -1747,7 +1748,7 @@ fn run_part(
             &mut raw,
         )?;
         let chosen: Vec<String> = serde_json::from_slice(&raw).context("модель не обрала типи")?;
-        eprintln!("обрано типи: {}", chosen.join(", "));
+        say!("обрано типи: {}", chosen.join(", "));
         Ok(chosen)
     });
     let full_task = with_run_args(full_task, run_args);
@@ -1758,7 +1759,7 @@ fn run_part(
             path: "src/main.rs".into(),
         };
         if let Ok(text) = session.execute(&first) {
-            eprintln!("\nsrc/main.rs прочитано автоматично");
+            say!("\nsrc/main.rs прочитано автоматично");
             history.push(format!(
                 "ТИ: {{\"tool\":\"read_file\",\"args\":{{\"path\":\"src/main.rs\"}}}}\nРЕЗУЛЬТАТ:\n{text}"
             ));
@@ -1774,7 +1775,7 @@ fn run_part(
         })
         .context("крок не вміщується в контекст: збільш n_ctx")?;
 
-        eprintln!(
+        say!(
             "\n--- крок {step}/{MAX_STEPS}: {} ---",
             session.flow.phase().label()
         );
@@ -1791,12 +1792,12 @@ fn run_part(
         let mut raw = Vec::new();
         // Відповідь видно вже під час генерації й цілком (без `[обрізано]`).
         let stats = {
-            let mut screen = std::io::stderr();
+            let mut screen = console::Writer::default();
             let mut out = crate::plan::Tee(&mut raw, &mut screen);
             context.generate(cfg, &system, &user, Some(&rules), &mut out)?
         };
         let raw = String::from_utf8_lossy(&raw).trim().to_owned();
-        eprintln!("[{stats}]");
+        say!("[{stats}]");
         totals.calls += 1;
 
         let mut written = None;
@@ -1816,7 +1817,7 @@ fn run_part(
                     }
                     // Завдання не виконано, хоч тести зелені: `done` лише після успішного запуску.
                     session.flow.on_run_failed();
-                    eprintln!("{}", clip(&run, 800));
+                    say!("{}", clip(&run, 800));
                     let message = format!(
                         "ПРОГРАМА НЕ ЗАПУСТИЛАСЬ, завдання не виконано.\n{run}\nВиправ код (replace_in_file або write_file) так, щоб програма працювала з цими аргументами; тест оновлюй разом із кодом."
                     );
@@ -1839,7 +1840,7 @@ fn run_part(
         let result = result.unwrap_or_else(|error| format!("ПОМИЛКА: {error:#}"));
         let shown = forget_failed(shown, &result);
         totals.changed.extend(session.changed.iter().cloned());
-        eprintln!("{}", clip(&result, 800));
+        say!("{}", clip(&result, 800));
         // Розбиттю завислого кроку потрібна помилка збірки, а не «файл не змінився».
         if !result.starts_with("ПОМИЛКА") || last_report.is_empty() {
             last_report = clip(&result, 700);

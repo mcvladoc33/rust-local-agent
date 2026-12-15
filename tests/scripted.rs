@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 use rust_local_agent::{
     agent, build,
     config::Config,
+    console::{self, Event},
     design,
     llm::{Chat, Model, Stats},
     plan,
@@ -178,6 +179,35 @@ fn good_code_finishes_in_two_steps() {
     // До чистого `test` інструмент `done` недоступний.
     assert!(!requests[0].allowed.contains("done"));
     assert!(requests[1].allowed.contains("done"));
+}
+
+/// Вивід агента йде через `console`, а не прямо в stderr: підписник бачить кроки й токени відповіді.
+#[test]
+fn agent_output_goes_through_the_console_channel() {
+    let project = Project::new("console");
+    let script = Script::new(&[write(GOOD), done()]);
+    let events = console::capture(|| {
+        project.task(&script);
+    });
+    let lines: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Line(text) => Some(text.as_str()),
+            Event::Chunk(_) => None,
+        })
+        .collect();
+    assert!(
+        lines.iter().any(|text| text.contains("крок 1/")),
+        "{lines:?}"
+    );
+    let streamed: String = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Chunk(text) => Some(text.as_str()),
+            Event::Line(_) => None,
+        })
+        .collect();
+    assert!(streamed.contains("write_file"), "{streamed}");
 }
 
 #[test]
