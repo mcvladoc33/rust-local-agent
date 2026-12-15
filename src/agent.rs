@@ -124,6 +124,41 @@ pub fn auto_approves(question: &str) -> bool {
         })
 }
 
+/// Перша річ верхнього рівня (`use`, `fn`, `struct`, `enum`), що стоїть у файлі двічі.
+/// Модель «виправляє» помилку, дописуючи копію замість заміни, і файл ламається ще більше.
+fn duplicate_item(text: &str) -> Option<String> {
+    const TOP: [&str; 8] = [
+        "use ",
+        "pub use ",
+        "fn ",
+        "pub fn ",
+        "struct ",
+        "pub struct ",
+        "enum ",
+        "pub enum ",
+    ];
+    let mut seen: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end();
+        if !TOP.iter().any(|prefix| line.starts_with(prefix)) {
+            continue;
+        }
+        let key = if line.ends_with(';') {
+            line
+        } else {
+            line.split(['(', '{', '<'])
+                .next()
+                .unwrap_or(line)
+                .trim_end()
+        };
+        if seen.contains(&key) {
+            return Some(key.to_owned());
+        }
+        seen.push(key);
+    }
+    None
+}
+
 /// Замінює фрагмент, лише якщо він трапляється рівно один раз.
 pub fn replace_once(text: &str, old: &str, new: &str) -> Result<String> {
     ensure!(!old.is_empty(), "old не може бути порожнім");
@@ -263,6 +298,39 @@ fn without_unused(log: &str) -> String {
         .join("\n")
 }
 
+/// Модель часто переписує `src/main.rs` без `fn main`, і крок падає з E0601, хоча сама
+/// функція тут ні до чого. Повертає новий текст із `fn main` зі старої версії: порожньою
+/// заготовкою, якщо старий `main` був шаблонним «Hello, world!».
+fn keep_main(old: &str, new: &str) -> Option<String> {
+    if new.contains("fn main(") {
+        return None;
+    }
+    let start = old.find("fn main(")?;
+    let open = start + old[start..].find('{')?;
+    let mut depth = 0usize;
+    let mut end = None;
+    for (i, c) in old[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(open + i + 1);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let block = &old[start..end?];
+    let block = if block.contains("Hello, world!") {
+        "fn main() {}"
+    } else {
+        block
+    };
+    Some(format!("{}\n\n{block}\n", new.trim_end()))
+}
+
 fn clip(text: &str, max_chars: usize) -> String {
     match text.char_indices().nth(max_chars) {
         Some((end, _)) => format!("{}\n[обрізано]", &text[..end]),
@@ -364,10 +432,14 @@ impl Session<'_> {
                          Виклич replace_in_file (old: 1-3 рядки з файлу) або write_file"
                     );
                 }
-                Ok(format!(
-                    "{}\n\n[Файл прочитано. Якщо завдання вимагає змін, зроби їх: replace_in_file або write_file.]",
-                    clip(&text, MAX_RESULT_CHARS)
-                ))
+                // Переписаний цілком файл із тестами не вміщується в `max_tokens`.
+                let hint = if text.chars().count() > 500 {
+                    "[Файл прочитано. Він уже містить код: не переписуй його через write_file, \
+                     а зміни чи додай потрібне через replace_in_file.]"
+                } else {
+                    "[Файл прочитано. Якщо завдання вимагає змін, зроби їх: replace_in_file або write_file.]"
+                };
+                Ok(format!("{}\n\n{hint}", clip(&text, MAX_RESULT_CHARS)))
             }
             Call::WriteFile { path, content } => {
                 let file = resolve(&self.root, path)?;
@@ -378,10 +450,16 @@ impl Session<'_> {
                     String::new()
                 };
                 // Модель бачить лише початок великого файлу і затерла б решту.
+                // Зіпсований копіями файл дозволено переписати: правкою його вже не врятувати.
                 ensure!(
-                    old.chars().count() <= MAX_RESULT_CHARS,
+                    old.chars().count() <= MAX_RESULT_CHARS || duplicate_item(&old).is_some(),
                     "файл великий: використай replace_in_file"
                 );
+                if duplicate_item(&old).is_none()
+                    && let Some(item) = duplicate_item(content)
+                {
+                    bail!("у новому файлі `{item}` стоїть двічі: залиш одну копію");
+                }
                 if content.trim_end() == old.trim_end() {
                     self.flow.on_unchanged(false);
                 }
@@ -392,6 +470,13 @@ impl Session<'_> {
                 self.flow.allow_change(path, file.exists())?;
                 let text = fs::read_to_string(&file)?;
                 let changed = replace_once(&text, old, new)?;
+                if duplicate_item(&text).is_none()
+                    && let Some(item) = duplicate_item(&changed)
+                {
+                    bail!(
+                        "після правки `{item}` стоїть у файлі двічі: заміни наявний фрагмент, а не дописуй копію"
+                    );
+                }
                 if changed.trim_end() == text.trim_end() {
                     self.flow.on_unchanged(true);
                 }
@@ -550,6 +635,13 @@ impl Session<'_> {
 
     fn save(&mut self, name: &str, file: &Path, old: &str, new: &str) -> Result<String> {
         let allows = |text: &str| text.matches("[allow(").count();
+        let restored = if flow::key(name) == "src/main.rs" {
+            keep_main(old, new)
+        } else {
+            None
+        };
+        let kept_main = restored.is_some();
+        let new = restored.as_deref().unwrap_or(new);
         // Інакше модель витрачає крок (до 160 с) на той самий файл чи кінцевий перенос рядка.
         ensure!(
             new.trim_end() != old.trim_end(),
@@ -558,6 +650,11 @@ impl Session<'_> {
         ensure!(
             allows(new) <= allows(old),
             "#[allow] заборонено: виправ причину попередження"
+        );
+        ensure!(
+            !name.ends_with(".rs")
+                || coverage::discarded_calls(new) <= coverage::discarded_calls(old),
+            "`let _ = f(..)` лише ховає попередження: надрукуй результат функції або використай його"
         );
         if name.ends_with(".rs") {
             let manifest = resolve(&self.root, "Cargo.toml")
@@ -581,6 +678,11 @@ impl Session<'_> {
             self.originals.entry(key).or_insert_with(|| old.to_owned());
         }
         self.changed.insert(name.replace('\\', "/"));
+        if kept_main {
+            return Ok(format!(
+                "записано {name}. У новому тексті не було fn main: її взято зі старої версії файлу, не видаляй її"
+            ));
+        }
         Ok(format!("записано {name}"))
     }
 
@@ -1197,6 +1299,9 @@ fn crate_api(root: &Path, dep: &flow::Dep, task: &str, pick: &mut Pick) -> Resul
         api::cards(&sources, &dep.code, &types)
     };
     let mut cards = cards_for(&types);
+    if let Some(text) = cards.as_mut() {
+        api::pin_signatures(text, &sources, task);
+    }
     if cards.is_none() {
         let mut names = api::type_names(&sources);
         names.truncate(MAX_CHOICES);
@@ -1205,6 +1310,9 @@ fn crate_api(root: &Path, dep: &flow::Dep, task: &str, pick: &mut Pick) -> Resul
         }
         types = pick(task, &names)?;
         cards = cards_for(&types);
+        if let Some(text) = cards.as_mut() {
+            api::pin_signatures(text, &sources, task);
+        }
     }
     let Some(cards) = cards else {
         return Ok(None);
@@ -1278,8 +1386,15 @@ pub fn run(
     run_args: &[String],
 ) -> Result<String> {
     let (header, steps) = split_steps(task);
+    let env = Env {
+        engine,
+        cfg,
+        root,
+        run_args,
+    };
+    let mut totals = Totals::default();
     if steps.is_empty() {
-        let summary = run_part(engine, cfg, root, task, confirm, run_args, false)?;
+        let summary = run_part(&env, task, confirm, false, &mut totals)?;
         let checked = verify_samples(root, task, confirm, run_args, &summary);
         return Ok(format!("{summary}{checked}"));
     }
@@ -1296,19 +1411,15 @@ pub fn run(
         let mut answer = |question: &str| {
             (number == total || !question.contains("cargo run")) && confirm(question)
         };
-        let done = match run_part(engine, cfg, root, &part, &mut answer, run_args, true) {
+        let done = match run_part(&env, &part, &mut answer, true, &mut totals) {
             Ok(summary) => Ok(summary),
             Err(error) => match error.downcast_ref::<Stalled>() {
                 Some(stall) => recover(
-                    &Env {
-                        engine,
-                        cfg,
-                        root,
-                        run_args,
-                    },
+                    &env,
                     (&header, &steps, index),
                     stall,
                     &mut answer,
+                    &mut totals,
                 ),
                 None => Err(error),
             },
@@ -1457,6 +1568,13 @@ fn parse_split(raw: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Для звіту за все завдання: кожен крок плану має свою `Session`.
+#[derive(Default)]
+struct Totals {
+    calls: usize,
+    changed: BTreeSet<String>,
+}
+
 /// Спільне для кроків одного завдання.
 #[derive(Clone, Copy)]
 struct Env<'a> {
@@ -1491,12 +1609,10 @@ fn recover(
     (header, steps, index): (&str, &[(bool, String)], usize),
     stall: &Stalled,
     confirm: &mut dyn FnMut(&str) -> bool,
+    totals: &mut Totals,
 ) -> Result<String> {
     let Env {
-        engine,
-        cfg,
-        root,
-        run_args,
+        engine, cfg, root, ..
     } = *env;
     let code = fs::read_to_string(root.join("src/main.rs")).unwrap_or_default();
     let user = format!(
@@ -1521,7 +1637,7 @@ fn recover(
     for (k, part) in parts.iter().enumerate() {
         eprintln!("\n--- підкрок {}/{}: {part} ---", k + 1, parts.len());
         let task = step_task(header, &all, index + k);
-        last = run_part(engine, cfg, root, &task, confirm, run_args, true)
+        last = run_part(env, &task, confirm, true, totals)
             .with_context(|| format!("підкрок {} з {} не виконано", k + 1, parts.len()))?;
         let now = fs::read_to_string(root.join("src/main.rs")).unwrap_or_default();
         if k + 1 < parts.len()
@@ -1591,14 +1707,18 @@ fn without_goal(header: &str) -> String {
 }
 
 fn run_part(
-    engine: &dyn Model,
-    cfg: &Config,
-    root: &Path,
+    env: &Env,
     task: &str,
     confirm: &mut dyn FnMut(&str) -> bool,
-    run_args: &[String],
     require_change: bool,
+    totals: &mut Totals,
 ) -> Result<String> {
+    let Env {
+        engine,
+        cfg,
+        root,
+        run_args,
+    } = *env;
     ensure!(
         root.join("Cargo.toml").is_file(),
         "{} не є проєктом cargo",
@@ -1669,9 +1789,15 @@ fn run_part(
             session.flow.must_write(),
         );
         let mut raw = Vec::new();
-        let stats = context.generate(cfg, &system, &user, Some(&rules), &mut raw)?;
+        // Відповідь видно вже під час генерації й цілком (без `[обрізано]`).
+        let stats = {
+            let mut screen = std::io::stderr();
+            let mut out = crate::plan::Tee(&mut raw, &mut screen);
+            context.generate(cfg, &system, &user, Some(&rules), &mut out)?
+        };
         let raw = String::from_utf8_lossy(&raw).trim().to_owned();
-        eprintln!("{}\n[{stats}]", clip(&raw, 300));
+        eprintln!("[{stats}]");
+        totals.calls += 1;
 
         let mut written = None;
         let (shown, result) = match serde_json::from_str::<Call>(&raw) {
@@ -1685,7 +1811,8 @@ fn run_part(
                 if let (Call::Done { .. }, Ok(summary)) = (&call, &result) {
                     let (failed, run) = session.run_program(run_args);
                     if !failed {
-                        return Ok(session.finish(summary, step, &run));
+                        session.changed.extend(totals.changed.iter().cloned());
+                        return Ok(session.finish(summary, totals.calls, &run));
                     }
                     // Завдання не виконано, хоч тести зелені: `done` лише після успішного запуску.
                     session.flow.on_run_failed();
@@ -1711,6 +1838,7 @@ fn run_part(
         };
         let result = result.unwrap_or_else(|error| format!("ПОМИЛКА: {error:#}"));
         let shown = forget_failed(shown, &result);
+        totals.changed.extend(session.changed.iter().cloned());
         eprintln!("{}", clip(&result, 800));
         // Розбиттю завислого кроку потрібна помилка збірки, а не «файл не змінився».
         if !result.starts_with("ПОМИЛКА") || last_report.is_empty() {
@@ -1903,6 +2031,23 @@ mod tests {
     }
 
     #[test]
+    fn copy_instead_of_replacement_is_found() {
+        assert_eq!(duplicate_item("use a::B;\nfn x() {}\nfn y() {}\n"), None);
+        assert_eq!(
+            duplicate_item("use a::B;\nfn x(a: u8) {}\nfn x(b: u8) {}\n").as_deref(),
+            Some("fn x")
+        );
+        assert_eq!(
+            duplicate_item("use a::B;\nuse a::B;\n").as_deref(),
+            Some("use a::B;")
+        );
+        assert_eq!(
+            duplicate_item("impl T {\n    fn x() {}\n    fn x() {}\n}\n"),
+            None
+        );
+    }
+
+    #[test]
     fn replace_needs_unique_match_and_keeps_crlf() {
         assert!(replace_once("a a", "a", "b").is_err());
         assert!(replace_once("a", "x", "b").is_err());
@@ -1975,6 +2120,24 @@ warning: `ram` (bin \"ram\") generated 2 warnings\n";
         for example in examples {
             assert!(serde_json::from_str::<Call>(example).is_ok(), "{example}");
         }
+    }
+
+    #[test]
+    fn dropped_main_is_restored_from_the_old_file() {
+        let old = "fn a() {}\n\nfn main() {\n    println!(\"{}\", \"{x}\");\n}\n";
+        let new = "fn a() {}\n\n#[cfg(test)]\nmod tests {}\n";
+        let fixed = keep_main(old, new).unwrap();
+        assert!(fixed.starts_with(new.trim_end()));
+        assert!(fixed.contains("fn main() {\n    println!"));
+        assert_eq!(keep_main(old, old), None);
+        assert_eq!(keep_main("fn a() {}\n", new), None);
+    }
+
+    #[test]
+    fn dropped_template_main_becomes_an_empty_one() {
+        let old = "fn main() {\n    println!(\"Hello, world!\");\n}\n";
+        let fixed = keep_main(old, "fn a() {}\n").unwrap();
+        assert!(fixed.ends_with("fn main() {}\n") && !fixed.contains("Hello"));
     }
 
     #[test]

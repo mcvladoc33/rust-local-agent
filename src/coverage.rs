@@ -155,6 +155,36 @@ fn block_end(code: &str, open: usize) -> usize {
     code.len()
 }
 
+/// Скільки разів код поза `#[cfg(test)]` відкидає результат своєї функції: `let _ = f(..)`.
+/// Так `dead_code` зникає, а програма нічого з функцією не робить.
+pub fn discarded_calls(source: &str) -> usize {
+    let mut code = blank(source, true);
+    while let Some(at) = code.find("#[cfg(test)]") {
+        let end = code[at..]
+            .find('{')
+            .map_or(code.len(), |open| block_end(&code, at + open));
+        code.replace_range(at..end, "");
+    }
+    code.match_indices("let _")
+        .filter(|(at, found)| {
+            if code[..*at].chars().next_back().is_some_and(is_ident) {
+                return false;
+            }
+            let rest = &code[at + found.len()..];
+            let statement = &rest[..rest.find(';').unwrap_or(rest.len())];
+            let Some((_, value)) = statement.split_once('=') else {
+                return false;
+            };
+            let value = value.trim_start();
+            let end = value.find(|c| !is_ident(c)).unwrap_or(value.len());
+            let (name, after) = value.split_at(end);
+            !name.is_empty()
+                && (after.starts_with('(') || after.starts_with("::<"))
+                && (code.contains(&format!("fn {name}(")) || code.contains(&format!("fn {name}<")))
+        })
+        .count()
+}
+
 /// Слова з їхніми позиціями.
 fn words(code: &str) -> Vec<(usize, &str)> {
     let mut all = Vec::new();
@@ -369,6 +399,20 @@ pub fn removed_tests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_results_thrown_away_to_hide_dead_code() {
+        let code = "fn f(x: u8) -> u8 { x }\nfn main() {\n    let _ = f(1);\n    let _unused: u8 = f(2);\n}\n";
+        assert_eq!(discarded_calls(code), 2);
+        for fine in [
+            "fn f() {}\nfn main() { let x = f(); }",
+            "fn main() { let _ = std::fs::remove_file(\"a\"); }",
+            "fn f() {}\nfn main() { // let _ = f();\n}",
+            "fn f() {}\n#[cfg(test)]\nmod tests { fn t() { let _ = f(); } }",
+        ] {
+            assert_eq!(discarded_calls(fine), 0, "{fine}");
+        }
+    }
 
     /// Назви без тестів, коли `old` замінено на `new` у єдиному файлі.
     fn missing(old: &str, new: &str) -> Vec<String> {

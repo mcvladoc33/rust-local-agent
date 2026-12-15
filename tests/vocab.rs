@@ -1,5 +1,6 @@
 //! Перевірка на словниках llama.cpp (без ваг моделі).
 //! Запуск: AGENT_VOCAB_DIR=<llama.cpp/models> cargo test --test vocab -- --ignored
+//! Словники, яких немає в теці, пропускаються; хоча б один має бути.
 use llama_cpp_2::{
     llama_backend::LlamaBackend,
     model::{LlamaModel, params::LlamaModelParams},
@@ -18,8 +19,15 @@ fn grammar_and_turn_tokens() {
         ("ggml-vocab-qwen35.gguf", ["<|im_start|>", "<|im_end|>"]),
         ("ggml-vocab-gemma-4.gguf", ["<|turn>", "<turn|>"]),
     ];
+    let mut checked = 0;
     for (file, markers) in cases {
-        let model = LlamaModel::load_from_file(&backend, dir.join(file), &params).unwrap();
+        let path = dir.join(file);
+        if !path.exists() {
+            eprintln!("{file}: словника немає в {}, пропускаю", dir.display());
+            continue;
+        }
+        checked += 1;
+        let model = LlamaModel::load_from_file(&backend, path, &params).unwrap();
         let vocab = model.vocab();
         for marker in markers {
             let tokens = vocab.tokenize(marker.as_bytes(), false, true);
@@ -130,4 +138,9 @@ fn grammar_and_turn_tokens() {
             "{file}"
         );
     }
+    assert!(
+        checked > 0,
+        "жодного словника не знайдено в {}",
+        dir.display()
+    );
 }

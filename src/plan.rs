@@ -181,6 +181,12 @@ pub fn run(engine: &dyn Model, cfg: &Config, task: &str, draft: &mut impl Write)
     for step in &mut plan.steps {
         steps::mend(&mut step.test);
     }
+    steps::only_named(&mut plan.steps, task, |s| &s.goal);
+    steps::merge_repeats(
+        &mut plan.steps,
+        |s| &s.goal,
+        |first, more| steps::join(&mut first.goal, &mut first.test, &more.goal, &more.test),
+    );
     for dep in &mut plan.crates {
         dep.version = registry::latest_version(&dep.name)?;
     }
@@ -241,7 +247,7 @@ pub fn save(
 }
 
 /// Збирає відповідь і водночас показує її.
-struct Tee<'a, W: Write>(&'a mut Vec<u8>, &'a mut W);
+pub(crate) struct Tee<'a, W: Write>(pub(crate) &'a mut Vec<u8>, pub(crate) &'a mut W);
 
 impl<W: Write> Write for Tee<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

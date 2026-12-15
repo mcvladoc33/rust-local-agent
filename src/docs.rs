@@ -851,12 +851,17 @@ pub fn error_hints(project: &Path, log: &str, crates: &[String]) -> Result<Optio
             }
         }
     }
+    let suggested = compiler_imports(log);
     if types.is_empty() && names.is_empty() {
-        return Ok(None);
+        return Ok((!suggested.is_empty())
+            .then(|| format!("З ВИХІДНИКІВ КРЕЙТА:\nКомпілятор підказує додати {suggested}\n")));
     }
     let found = metadata(project)?;
 
     let mut report = String::new();
+    if !suggested.is_empty() {
+        report.push_str(&format!("Компілятор підказує додати {suggested}\n"));
+    }
     for (root, name) in names.iter().take(MAX_IMPORTS) {
         let roots = match root {
             Some(root) => std::slice::from_ref(root),
@@ -917,6 +922,28 @@ pub fn error_hints(project: &Path, log: &str, crates: &[String]) -> Result<Optio
         }
     }
     Ok((!report.is_empty()).then(|| format!("З ВИХІДНИКІВ КРЕЙТА:\n{report}")))
+}
+
+/// `use ...;` із підказок компілятора («trait .. is implemented but not in scope»).
+/// Вони стоять нижче за помилку й губляться, коли вивід обрізано.
+fn compiler_imports(log: &str) -> String {
+    let mut found: Vec<&str> = Vec::new();
+    for line in log.lines() {
+        let Some((_, rest)) = line.split_once("+ use ") else {
+            continue;
+        };
+        let Some(path) = rest.trim().strip_suffix(';') else {
+            continue;
+        };
+        if found.len() < 3 && !found.contains(&path) {
+            found.push(path);
+        }
+    }
+    found
+        .iter()
+        .map(|path| format!("`use {path};`"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]
@@ -1191,6 +1218,13 @@ pub struct Adder<T>(T);
         let shown = held_types(&sources, "Grid", &members(&sources, "Grid"));
         assert!(shown.contains("Читати `Dot`"), "{shown}");
         assert!(shown.contains("fn symbol(&self)"), "{shown}");
+    }
+
+    #[test]
+    fn takes_imports_from_compiler_suggestions() {
+        let log = "help: trait `Widget` which provides `render` is implemented but not in scope; perhaps you want to import it\n   |\n 1 + use ratatui::widgets::Widget;\n   |\n";
+        assert_eq!(compiler_imports(log), "`use ratatui::widgets::Widget;`");
+        assert_eq!(compiler_imports("error: x"), "");
     }
 
     #[test]

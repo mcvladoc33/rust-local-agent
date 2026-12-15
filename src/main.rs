@@ -50,7 +50,7 @@ fn main() -> Result<()> {
             if design::run(&engine, &cfg, Path::new(&args[1]), &mut confirm)? {
                 println!("кроки записано в AGENT.md");
             } else {
-                println!("кроки не записано");
+                println!("кроки не записано, AGENT.md без змін");
             }
             Ok(())
         }
@@ -163,17 +163,49 @@ fn chat(cfg: &config::Config) -> Result<()> {
     }
 }
 
-/// Усе, крім «y» чи «т», означає відмову.
+/// Відповідь на питання: `Some(true)` «так», `Some(false)` «ні», `None` незрозуміло.
+/// Українська розкладка: клавіша Y дає «н», клавіша N дає «т», тож «н» це «так», а «т» це «ні».
+/// Порожня відповідь (Enter) означає «ні».
+fn parse_answer(text: &str) -> Option<bool> {
+    match text.trim().to_lowercase().as_str() {
+        "y" | "yes" | "н" | "так" => Some(true),
+        "" | "n" | "no" | "т" | "ні" => Some(false),
+        _ => None,
+    }
+}
+
+/// Питає, доки відповідь не буде зрозумілою; кінець вводу означає «ні».
 fn confirm(question: &str) -> bool {
-    eprint!("{question} [y/N] ");
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer).is_ok()
-        && matches!(answer.trim(), "y" | "Y" | "т" | "Т")
+    loop {
+        eprint!("{question} [y/N] ");
+        let mut answer = String::new();
+        match std::io::stdin().read_line(&mut answer) {
+            Ok(n) if n > 0 => {}
+            _ => return false,
+        }
+        match parse_answer(&answer) {
+            Some(yes) => return yes,
+            None => eprintln!("Не зрозумів «{}»: введи y або n.", answer.trim()),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answer_understands_both_layouts_and_asks_again_on_noise() {
+        for yes in ["y", "Y", " yes\r\n", "н", "Н", "так"] {
+            assert_eq!(parse_answer(yes), Some(true), "{yes:?}");
+        }
+        for no in ["n", "N", "т", "Т", "ні", "", "\n"] {
+            assert_eq!(parse_answer(no), Some(false), "{no:?}");
+        }
+        for unclear in ["yy", "ь", "1", "ок"] {
+            assert_eq!(parse_answer(unclear), None, "{unclear:?}");
+        }
+    }
 
     #[test]
     fn task_from_file_keeps_quotes() {

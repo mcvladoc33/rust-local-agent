@@ -181,6 +181,28 @@ fn good_code_finishes_in_two_steps() {
 }
 
 #[test]
+fn report_counts_calls_of_every_plan_step() {
+    let project = Project::new("totals");
+    let second = GOOD
+        .replace(
+            "fn main() {",
+            "fn double(x: i32) -> i32 {\n    sum(x, x)\n}\n\nfn main() {",
+        )
+        .replace("sum(2, 3));", "double(2));")
+        .replace(
+            "    #[test]",
+            "    #[test]\n    fn doubles() {\n        assert_eq!(double(2), 4);\n    }\n\n    #[test]",
+        );
+    let script = Script::new(&[write(GOOD), done(), write(&second), done()]);
+    let summary = project.task_with(
+        &script,
+        "## Кроки\n1. [ ] fn sum(a: i32, b: i32) -> i32 Тест: sum(2, 3) == 5\n2. [ ] fn double(x: i32) -> i32 Тест: double(2) == 4\n",
+    );
+    assert!(summary.contains("кроків: 4"), "{summary}");
+    assert!(summary.contains("змінені файли: src/main.rs"), "{summary}");
+}
+
+#[test]
 fn failed_test_allows_only_a_point_fix() {
     let project = Project::new("fix");
     let wrong = GOOD.replace("a + b", "a - b");
@@ -307,12 +329,9 @@ fn replays_recorded_run() {
 
     assert!(build::prepare(root, yes).unwrap());
 
-    let script = recorded("design");
-    assert!(design::run(&script, &cfg, root, yes).unwrap());
-    assert!(
-        script.answers.borrow().is_empty(),
-        "design: лишились відповіді"
-    );
+    // Без API зовнішніх крейтів design не кличе модель і лишає кроки з plan.
+    let script = Script::new(&Vec::<String>::new());
+    assert!(!design::run(&script, &cfg, root, yes).unwrap());
 
     let script = recorded("task");
     let task = fs::read_to_string(root.join("AGENT.md")).unwrap();

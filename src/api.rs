@@ -67,12 +67,21 @@ pub fn mentioned(text: &str) -> Vec<&str> {
     let mut found: Vec<&str> = Vec::new();
     for word in text.split(|c: char| !(is_ident(c) || c == ':')) {
         let word = word.trim_matches(':');
-        let name = word.rsplit("::").next().unwrap_or(word);
-        if name.starts_with(|c: char| c.is_ascii_uppercase())
-            && !STD.contains(&name)
-            && !found.iter().any(|w| w.rsplit("::").next() == Some(name))
-        {
-            found.push(word);
+        // `semver::Version::parse`: тип стоїть перед методом, тож шлях обрізається по ньому.
+        let mut at = 0;
+        let mut typed: Option<(usize, &str)> = None;
+        for segment in word.split("::") {
+            at += segment.len();
+            if segment.starts_with(|c: char| c.is_ascii_uppercase()) {
+                typed = Some((at, segment));
+            }
+            at += 2;
+        }
+        let Some((end, name)) = typed else {
+            continue;
+        };
+        if !STD.contains(&name) && !found.iter().any(|w| w.rsplit("::").next() == Some(name)) {
+            found.push(&word[..end]);
         }
     }
     found
@@ -346,6 +355,53 @@ fn card(
     Some((text, file.to_owned(), related))
 }
 
+/// Методи, чиї сигнатури крок названо після «Використай з API:» (`pub fn set_string<T, S>(..)`),
+/// мають бути в картках: відбір за рангом їх міг відсіяти, і модель тоді вигадує свої.
+pub fn pin_signatures(cards: &mut String, sources: &Sources, task: &str) {
+    let Some((_, wanted)) = task.split_once("Використай з API:") else {
+        return;
+    };
+    let wanted = wanted.split(" Тест:").next().unwrap_or(wanted);
+    for part in wanted.split("fn ").skip(1) {
+        let method: String = part.chars().take_while(|c| is_ident(*c)).collect();
+        if method.is_empty() {
+            continue;
+        }
+        let (plain, generic) = (format!("fn {method}("), format!("fn {method}<"));
+        let titles: Vec<String> = cards
+            .lines()
+            .filter_map(|l| l.strip_prefix("## ").map(|t| t.trim().to_owned()))
+            .collect();
+        for title in titles {
+            let header = format!("## {title}\n");
+            let Some(at) = cards.find(&header) else {
+                continue;
+            };
+            let start = at + header.len();
+            let end = cards[start..]
+                .find("\n## ")
+                .map_or(cards.len(), |i| start + i + 1);
+            let block = &cards[start..end];
+            if block.contains(&plain) || block.contains(&generic) {
+                break;
+            }
+            let Some(line) = docs::members(sources, &title)
+                .into_iter()
+                .find(|m| m.contains(&plain) || m.contains(&generic))
+            else {
+                continue;
+            };
+            let mut at = end;
+            if end == cards.len() && !cards.ends_with('\n') {
+                cards.push('\n');
+                at = cards.len();
+            }
+            cards.insert_str(at, &format!("{line}\n"));
+            break;
+        }
+    }
+}
+
 /// Картки для названих типів і тих, без яких ними не скористатись.
 pub fn cards(sources: &Sources, krate: &str, names: &[&str]) -> Option<String> {
     let mut report = String::new();
@@ -445,6 +501,22 @@ pub trait Draw {
     }
 
     #[test]
+    fn signature_named_in_the_step_is_pinned_to_its_card() {
+        let mut cards =
+            "## Canvas\npub fn empty(size: Size) -> Self\n## Dot\npub fn symbol(&self) -> &str\n"
+                .to_owned();
+        let task = "fn draw(c: &mut Canvas): малює. Використай з API: pub fn set(mut self) -> Self. Тест: x == 1";
+        pin_signatures(&mut cards, &lib(), task);
+        assert_eq!(
+            cards,
+            "## Canvas\npub fn empty(size: Size) -> Self\npub fn set(mut self) -> Self\n## Dot\npub fn symbol(&self) -> &str\n"
+        );
+        let again = cards.clone();
+        pin_signatures(&mut cards, &lib(), task);
+        assert_eq!(cards, again);
+    }
+
+    #[test]
     fn keeps_constructors_and_getters_within_limit() {
         let members = [
             "pub a: u8",
@@ -478,6 +550,12 @@ pub trait Draw {
             trait_with_arity(&lib(), "demo", &["Label"], "draw", 2),
             None
         );
+    }
+
+    #[test]
+    fn type_before_a_method_is_named() {
+        let text = "use semver::Version::parse, потім Buffer::set_string і std::env::args.";
+        assert_eq!(mentioned(text), ["semver::Version", "Buffer"]);
     }
 
     #[test]
