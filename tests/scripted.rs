@@ -350,7 +350,23 @@ fn replays_recorded_run() {
     let yes = &mut |_: &str| true;
 
     let script = recorded("plan");
-    let draft = plan::run(&script, &cfg, RECORDED_TASK, &mut std::io::sink()).unwrap();
+    let mut planned = None;
+    let events = console::capture(|| {
+        planned = Some(plan::run(
+            &script,
+            &cfg,
+            RECORDED_TASK,
+            &mut std::io::sink(),
+        ));
+    });
+    let draft = planned.unwrap().unwrap();
+    // Статистика генерації йде в `console`, а не прямо в stderr.
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Line(text) if text.starts_with("[запит"))),
+        "plan: {events:?}"
+    );
     assert!(plan::save(root, RECORDED_TASK, &draft, yes).unwrap());
     assert!(
         script.answers.borrow().is_empty(),
@@ -361,7 +377,17 @@ fn replays_recorded_run() {
 
     // Без API зовнішніх крейтів design не кличе модель і лишає кроки з plan.
     let script = Script::new(&Vec::<String>::new());
-    assert!(!design::run(&script, &cfg, root, yes).unwrap());
+    let mut designed = None;
+    let events = console::capture(|| {
+        designed = Some(design::run(&script, &cfg, root, &mut *yes).unwrap());
+    });
+    assert_eq!(designed, Some(false));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Line(text) if text.contains("design пропущено"))),
+        "design: {events:?}"
+    );
 
     let script = recorded("task");
     let task = fs::read_to_string(root.join("AGENT.md")).unwrap();

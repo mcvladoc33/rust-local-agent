@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use rust_local_agent::{agent, build, config, design, docs, llm, plan, tools};
+use rust_local_agent::{agent, build, config, console, design, docs, llm, plan, tools};
 use std::{path::Path, time::Duration};
 
 const CHAT_PROMPT: &str = "Ти інженер Rust. Відповідай українською, коротко і лише на поставлене питання. \
@@ -22,8 +22,8 @@ fn main() -> Result<()> {
             let engine = llm::Engine::load(&cfg)?;
             let root = Path::new(&args[1]);
             let task = args[2..].join(" ");
-            // Чернетка JSON іде в stderr: на CPU генерація триває довго.
-            let plan = plan::run(&engine, &cfg, &task, &mut std::io::stderr())?;
+            // Чернетка JSON іде в `console` (stderr): на CPU генерація триває довго.
+            let plan = plan::run(&engine, &cfg, &task, &mut console::Writer::default())?;
             print!("\n{plan}");
             if plan.lacks_runtime(&task) {
                 println!(

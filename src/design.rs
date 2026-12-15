@@ -1,7 +1,15 @@
 //! DESIGN, між `build` і `task`: завдання з `AGENT.md` ділиться на кроки-функції за справжнім
 //! API залежностей. Модель обирає, які методи з карток викликає кожна функція (граматика
 //! пускає лише їх), а код дописує їхні сигнатури в текст кроку. `task` потім виконує по одному.
-use crate::{agent, api, config::Config, flow, llm::Model, plan::Tee, samples, steps};
+use crate::{
+    agent, api,
+    config::Config,
+    console::{self, say},
+    flow,
+    llm::Model,
+    plan::Tee,
+    samples, steps,
+};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -885,7 +893,7 @@ fn keep_plan_steps(draft: &mut Draft, old: &[(String, String)], restore_goals: b
             .iter()
             .any(|s| first_name(&s.goal).as_deref() == Some(name.as_str()))
     {
-        eprintln!("design загубив останній крок плану `{name}`: повертаю");
+        say!("design загубив останній крок плану `{name}`: повертаю");
         let test = if test.is_empty() {
             steps::GENERIC_TEST.to_owned()
         } else {
@@ -924,14 +932,14 @@ pub fn run(
         match crate_cards(root, &dep, &brief) {
             Ok(Some(block)) => cards.push_str(&format!("API {}:\n{block}\n", dep.package)),
             Ok(None) => {}
-            Err(error) => eprintln!("увага, API {} не додано: {error:#}", dep.package),
+            Err(error) => say!("увага, API {} не додано: {error:#}", dep.package),
         }
     }
-    eprintln!("{cards}");
+    say!("{cards}");
     let items = api_items(&cards);
     // Без API з карток design нічого не додає до кроків plan, а лише переписує їх гірше.
     if items.is_empty() {
-        eprintln!("design пропущено: немає API зовнішніх крейтів, кроки з plan лишаються як є");
+        say!("design пропущено: немає API зовнішніх крейтів, кроки з plan лишаються як є");
         return Ok(false);
     }
     let names: Vec<String> = items.iter().map(|(name, _)| name.clone()).collect();
@@ -946,7 +954,7 @@ pub fn run(
         .take(MAX_FIXED)
         .collect();
     if !sigs.is_empty() {
-        eprintln!("функції із завдання: {}", sigs.len());
+        say!("функції із завдання: {}", sigs.len());
     }
     let grammar = grammar(&names);
     let fixed = line_grammar(&sigs, &names, struct_name(task).as_deref());
@@ -965,7 +973,7 @@ pub fn run(
     let fields = (!from_task.is_empty()).then_some(from_task);
     let mut generate = |note: &str| -> Result<Draft> {
         let mut raw = Vec::new();
-        let mut screen = std::io::stderr();
+        let mut screen = console::Writer::default();
         let stats = if sigs.is_empty() {
             let user = format!("{brief}\n\n{cards}{note}");
             let mut out = Tee(&mut raw, &mut screen);
@@ -976,7 +984,7 @@ pub fn run(
             let mut out = Tee(&mut raw, &mut screen);
             chat.generate(cfg, LINE_SYSTEM, &user, Some(&fixed), &mut out)?
         };
-        eprintln!("[{stats}]");
+        say!("[{stats}]");
         let mut draft: Draft = if sigs.is_empty() {
             serde_json::from_slice(&raw)
                 .context("кроки неповні або хибні (можливо, перевищено max_tokens)")?
@@ -1008,7 +1016,7 @@ pub fn run(
         if broken.is_empty() {
             break;
         }
-        eprintln!("кроки з обірваним текстом: {}, складаю знову", broken.len());
+        say!("кроки з обірваним текстом: {}, складаю знову", broken.len());
         let note = if sigs.is_empty() {
             steps::retry_note(&broken)
         } else {
@@ -1091,7 +1099,7 @@ pub fn run(
     }
     let new = replace_steps(&text, &render(&draft, &items)?);
     if new == text {
-        eprintln!("design нічого не змінив у кроках");
+        say!("design нічого не змінив у кроках");
         return Ok(false);
     }
     let patch = agent::diff("AGENT.md", &text, &new);

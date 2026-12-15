@@ -1,5 +1,5 @@
 //! Режим PLAN: модель заповнює структуру, а повноту й шляхи перевіряє код.
-use crate::{agent, config::Config, llm::Model, registry, steps, tools};
+use crate::{agent, config::Config, console::say, llm::Model, registry, steps, tools};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{collections::HashSet, fmt, fs, io::Write, path::Path};
@@ -122,7 +122,7 @@ pub fn run(engine: &dyn Model, cfg: &Config, task: &str, draft: &mut impl Write)
         let system = format!("{system}\n\nФАКТИ:\n{facts}");
         let mut out = Tee(&mut raw, &mut *draft);
         let stats = session.generate(cfg, &system, user, Some(grammar), &mut out)?;
-        eprintln!("[{stats}]");
+        say!("[{stats}]");
         Ok(String::from_utf8_lossy(&raw).into_owned())
     };
 
@@ -137,7 +137,7 @@ pub fn run(engine: &dyn Model, cfg: &Config, task: &str, draft: &mut impl Write)
 
     let mut found: Vec<registry::Found> = Vec::new();
     for query in &queries.queries {
-        eprintln!("cargo search {query}");
+        say!("cargo search {query}");
         match registry::search(query) {
             Ok(results) => {
                 for item in results {
@@ -147,7 +147,7 @@ pub fn run(engine: &dyn Model, cfg: &Config, task: &str, draft: &mut impl Write)
                 }
             }
             // Без мережі план можливий, але лише на std.
-            Err(error) => eprintln!("увага, пошук не вдався: {error:#}"),
+            Err(error) => say!("увага, пошук не вдався: {error:#}"),
         }
     }
 
@@ -169,7 +169,7 @@ pub fn run(engine: &dyn Model, cfg: &Config, task: &str, draft: &mut impl Write)
         if broken.is_empty() {
             break;
         }
-        eprintln!("кроки з обірваним текстом: {}, складаю знову", broken.len());
+        say!("кроки з обірваним текстом: {}, складаю знову", broken.len());
         let again = ask(
             SYSTEM,
             &format!("{user}{}", steps::retry_note(&broken)),
@@ -206,7 +206,7 @@ fn add_runtime(plan: &mut Plan, task: &str, version_of: impl Fn(&str) -> Result<
             reason: "рантайм для async (додано агентом)".into(),
             version,
         }),
-        Err(error) => eprintln!("увага, tokio не додано: {error:#}"),
+        Err(error) => say!("увага, tokio не додано: {error:#}"),
     }
 }
 
