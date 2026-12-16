@@ -16,3 +16,4 @@ pub mod samples;
 pub mod steps;
 pub mod templates;
 pub mod tools;
+pub mod tui;

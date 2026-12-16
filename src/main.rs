@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
-use rust_local_agent::{agent, build, config, console, design, docs, llm, plan, tools};
+use rust_local_agent::{
+    agent, build, config, confirm as ask, console, design, docs, llm, plan, tools, tui,
+};
 use std::{path::Path, time::Duration};
 
 const CHAT_PROMPT: &str = "Ти інженер Rust. Відповідай українською, коротко і лише на поставлене питання. \
@@ -71,6 +73,15 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("chat") if args.len() == 1 => chat(&cfg),
+        Some("tui") if args.len() == 1 => {
+            // Відправник питань живе, доки відкритий екран; модель прийде в 7.3.
+            let (_ask, questions) = ask::channel();
+            let events = console::channel();
+            let model = cfg.model.file_stem().unwrap_or_default().to_string_lossy();
+            let result = tui::run(&model, &events, &questions);
+            console::clear_sink();
+            Ok(result?)
+        }
         Some("docs") if args.len() == 4 => {
             println!(
                 "{}",
@@ -92,7 +103,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "використання: rust-local-agent plan <тека> <задача> | build <тека> | design <тека> | chat | task [--yes] [--run <аргумент>]... <тека> [завдання | --file шлях] | check <тека> | docs <тека> <крейт> <назва>"
+            "використання: rust-local-agent plan <тека> <задача> | build <тека> | design <тека> | chat | tui | task [--yes] [--run <аргумент>]... <тека> [завдання | --file шлях] | check <тека> | docs <тека> <крейт> <назва>"
         ),
     }
 }

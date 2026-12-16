@@ -210,6 +210,7 @@ mod tests {
             ("steps.rs", include_str!("steps.rs")),
             ("templates.rs", include_str!("templates.rs")),
             ("tools.rs", include_str!("tools.rs")),
+            ("tui.rs", include_str!("tui.rs")),
         ] {
             for call in ["eprintln!(", "eprint!("] {
                 assert!(!source.contains(call), "{name}: {call}");
