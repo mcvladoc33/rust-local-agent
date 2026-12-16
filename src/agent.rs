@@ -863,6 +863,8 @@ impl Session<'_> {
     }
 
     fn build(&mut self, args: &[&str]) -> Result<String> {
+        // Після скасування про запуск уже не питаємо.
+        crate::cancel::check()?;
         // Збірка й тести виконують код проєкту та залежностей.
         ensure!(
             (self.confirm)(&format!("Запустити cargo {}?", args[0])),
@@ -1809,8 +1811,11 @@ fn run_part(
                 }
                 let result = session.execute(&call);
                 let result = session.follow_up(&call, result);
+                // Скасований `cargo` не повинен стати звичайним результатом для моделі.
+                crate::cancel::check()?;
                 if let (Call::Done { .. }, Ok(summary)) = (&call, &result) {
                     let (failed, run) = session.run_program(run_args);
+                    crate::cancel::check()?;
                     if !failed {
                         session.changed.extend(totals.changed.iter().cloned());
                         return Ok(session.finish(summary, totals.calls, &run));

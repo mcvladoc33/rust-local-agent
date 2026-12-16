@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod api;
 pub mod build;
+pub mod cancel;
 pub mod config;
 pub mod console;
 pub mod coverage;

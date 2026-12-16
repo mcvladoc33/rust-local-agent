@@ -1,3 +1,4 @@
+use crate::cancel;
 use anyhow::{Context, Result, bail};
 use std::{
     fs,
@@ -5,7 +6,7 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use wait_timeout::ChildExt;
 
@@ -46,10 +47,32 @@ pub struct Outcome {
     pub log: String,
 }
 
+/// Як часто під час очікування `cargo` перевіряється скасування.
+const POLL: Duration = Duration::from_millis(100);
+
+/// Чекає порціями по `POLL`. `None`: таймаут минув.
+fn wait_or_cancel<T>(
+    timeout: Duration,
+    mut wait: impl FnMut(Duration) -> std::io::Result<Option<T>>,
+) -> Result<Option<T>> {
+    let started = Instant::now();
+    loop {
+        cancel::check()?;
+        let left = timeout.saturating_sub(started.elapsed());
+        if let Some(status) = wait(left.min(POLL))? {
+            return Ok(Some(status));
+        }
+        if left.is_zero() {
+            return Ok(None);
+        }
+    }
+}
+
 /// Вивід іде у файл, щоб довгий лог не заблокував процес.
 pub fn cargo(dir: &Path, args: &[&str], timeout: Duration) -> Result<Outcome> {
     // Паралельні виклики можуть отримати однаковий час (Windows: os error 80), тому є лічильник.
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    cancel::check()?;
     let log_path = std::env::temp_dir().join(format!(
         "agent-{}-{}-{}.log",
         std::process::id(),
@@ -69,8 +92,9 @@ pub fn cargo(dir: &Path, args: &[&str], timeout: Duration) -> Result<Outcome> {
         .stderr(file.try_clone()?)
         .spawn()
         .context("не вдалося запустити cargo")?;
-    let status = child.wait_timeout(timeout)?;
-    if status.is_none() {
+    let status = wait_or_cancel(timeout, |slice| child.wait_timeout(slice));
+    // Таймаут, скасування чи помилка очікування: `cargo` не лишається працювати.
+    if !matches!(status, Ok(Some(_))) {
         child.kill()?;
         child.wait()?;
     }
@@ -79,7 +103,7 @@ pub fn cargo(dir: &Path, args: &[&str], timeout: Duration) -> Result<Outcome> {
     file.read_to_end(&mut bytes)?;
     drop(file);
     fs::remove_file(&log_path)?;
-    let Some(status) = status else {
+    let Some(status) = status? else {
         bail!("cargo {args:?}: перевищено таймаут");
     };
     Ok(Outcome {
@@ -113,6 +137,27 @@ pub fn toolchain_facts() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_stops_on_cancel_and_on_timeout() {
+        use std::sync::{Arc, atomic::AtomicBool};
+        let flag = Arc::new(AtomicBool::new(false));
+        let _watch = cancel::watch(Arc::clone(&flag));
+        let late = wait_or_cancel::<()>(Duration::ZERO, |_| Ok(None));
+        assert_eq!(late.unwrap(), None);
+
+        let mut polls = 0;
+        let stopped = wait_or_cancel::<()>(Duration::from_secs(60), |_| {
+            polls += 1;
+            flag.store(polls == 3, std::sync::atomic::Ordering::Relaxed);
+            Ok(None)
+        });
+        assert!(stopped.unwrap_err().is::<cancel::Cancelled>());
+        assert_eq!(polls, 3);
+        // Піднятий прапорець не дає навіть запустити `cargo`.
+        let refused = cargo(Path::new("."), &["--version"], Duration::from_secs(60));
+        assert!(refused.is_err_and(|e| e.is::<cancel::Cancelled>()));
+    }
 
     #[test]
     fn blocks_escape() {

@@ -1,5 +1,5 @@
 use crate::console::say;
-use crate::{config::Config, templates::Family};
+use crate::{cancel, config::Config, templates::Family};
 use anyhow::{Context, Result, ensure};
 use llama_cpp_2::{
     context::{
@@ -329,6 +329,7 @@ impl Session<'_> {
             "хибний чанк {chunk_size}"
         );
         for (i, chunk) in tokens[from..to].chunks(chunk_size).enumerate() {
+            cancel::check()?;
             batch.clear();
             for (j, &token) in chunk.iter().enumerate() {
                 let pos = from + i * chunk_size + j;
@@ -468,6 +469,7 @@ impl Session<'_> {
         grammar: Option<&str>,
         out: &mut impl Write,
     ) -> Result<Stats> {
+        cancel::check()?;
         let engine = self.engine;
         let vocab = engine.model.vocab();
         let mut batch = LlamaBatch::new(N_BATCH, 1);
@@ -486,6 +488,7 @@ impl Session<'_> {
         let mut produced: Vec<LlamaToken> = Vec::new();
         let mut sample_time = Duration::ZERO;
         for pos in (i32::try_from(tokens.len())?..).take(cfg.max_tokens) {
+            cancel::check()?;
             let sampling = Instant::now();
             let token = pick(&self.ctx, batch.n_tokens() - 1, &mut free, grammar.as_mut());
             sample_time += sampling.elapsed();
