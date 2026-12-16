@@ -1,3 +1,4 @@
+use crate::console::say;
 use crate::{config::Config, templates::Family};
 use anyhow::{Context, Result, ensure};
 use llama_cpp_2::{
@@ -500,7 +501,7 @@ impl Session<'_> {
             pending.extend(vocab.token_to_piece(token, false, None));
             write_utf8(&mut pending, out)?;
             if is_looping(&produced) {
-                eprintln!("\nувага: відповідь зациклилась, генерацію зупинено");
+                say!("\nувага: відповідь зациклилась, генерацію зупинено");
                 break;
             }
             batch.clear();

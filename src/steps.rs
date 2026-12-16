@@ -2,6 +2,8 @@
 //! Такий текст нічого не перевіряє й ламає виконання кроку, тож його ловить код:
 //! спершу повторний запит із підказкою, а якщо не допомогло, тест замінюється загальним.
 
+use crate::console::say;
+
 /// Скільки разів перегенерувати кроки з обірваним текстом.
 pub const MAX_RETRIES: usize = 2;
 
@@ -272,7 +274,7 @@ pub fn only_named<T>(steps: &mut Vec<T>, task: &str, goal: fn(&T) -> &str) {
     let before = steps.len();
     steps.retain(wanted);
     if steps.len() < before {
-        eprintln!(
+        say!(
             "завдання називає лише `{name}`: відкинуто зайвих кроків: {}",
             before - steps.len()
         );

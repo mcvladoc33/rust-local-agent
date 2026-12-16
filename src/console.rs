@@ -189,6 +189,32 @@ mod tests {
         assert_eq!(outer, [Event::Line("out".into())]);
     }
 
+    /// Бібліотека не друкує повз канал: інакше рядок зіпсує екран TUI.
+    #[test]
+    fn library_prints_only_through_the_channel() {
+        for (name, source) in [
+            ("agent.rs", include_str!("agent.rs")),
+            ("api.rs", include_str!("api.rs")),
+            ("build.rs", include_str!("build.rs")),
+            ("config.rs", include_str!("config.rs")),
+            ("coverage.rs", include_str!("coverage.rs")),
+            ("design.rs", include_str!("design.rs")),
+            ("docs.rs", include_str!("docs.rs")),
+            ("flow.rs", include_str!("flow.rs")),
+            ("llm.rs", include_str!("llm.rs")),
+            ("plan.rs", include_str!("plan.rs")),
+            ("registry.rs", include_str!("registry.rs")),
+            ("samples.rs", include_str!("samples.rs")),
+            ("steps.rs", include_str!("steps.rs")),
+            ("templates.rs", include_str!("templates.rs")),
+            ("tools.rs", include_str!("tools.rs")),
+        ] {
+            for call in ["eprintln!(", "eprint!("] {
+                assert!(!source.contains(call), "{name}: {call}");
+            }
+        }
+    }
+
     #[test]
     fn channel_delivers_events() {
         // Лишає потік без підписника, навіть якщо перевірка впаде.

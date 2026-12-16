@@ -1,4 +1,5 @@
 //! BUILD, перший крок: проєкт і залежності за затвердженим `AGENT.md`.
+use crate::console::say;
 use crate::{agent, tools};
 use anyhow::{Context, Result, ensure};
 use std::{fs, path::Path, time::Duration};
@@ -105,7 +106,7 @@ pub fn prepare(root: &Path, confirm: &mut dyn FnMut(&str) -> bool) -> Result<boo
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = tools::cargo(root, &args, TIMEOUT)?;
         ensure!(out.success, "cargo {shown}: {}", out.log.trim());
-        eprintln!("{}", out.log.trim());
+        say!("{}", out.log.trim());
     }
     Ok(true)
 }

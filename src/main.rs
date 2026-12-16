@@ -61,7 +61,7 @@ fn main() -> Result<()> {
             let engine = llm::Engine::load(&cfg)?;
             let mut approve = |question: &str| {
                 if yes && agent::auto_approves(question) {
-                    eprintln!("{question} y (--yes)");
+                    console::line(format_args!("{question} y (--yes)"));
                     return true;
                 }
                 confirm(question)
