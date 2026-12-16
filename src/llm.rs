@@ -275,6 +275,16 @@ pub struct Session<'a> {
     task: Option<Checkpoint>,
 }
 
+// TUI (етап 7) тримає модель в окремому потоці. Якщо після оновлення `llama-cpp-2`
+// ці типи перестануть передаватись між потоками, це покаже вже компіляція.
+const _: () = {
+    const fn send<T: Send>() {}
+    const fn sync<T: Sync>() {}
+    send::<Engine>();
+    sync::<Engine>();
+    send::<Session<'static>>();
+};
+
 impl Session<'_> {
     /// Запам'ятовує початок `user`, спільний для всіх наступних запитів.
     pub fn pin(&mut self, user_start: &str) {
