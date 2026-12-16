@@ -3,6 +3,7 @@ pub mod api;
 pub mod build;
 pub mod cancel;
 pub mod config;
+pub mod confirm;
 pub mod console;
 pub mod coverage;
 pub mod design;

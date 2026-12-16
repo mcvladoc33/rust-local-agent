@@ -198,6 +198,7 @@ mod tests {
             ("build.rs", include_str!("build.rs")),
             ("cancel.rs", include_str!("cancel.rs")),
             ("config.rs", include_str!("config.rs")),
+            ("confirm.rs", include_str!("confirm.rs")),
             ("coverage.rs", include_str!("coverage.rs")),
             ("design.rs", include_str!("design.rs")),
             ("docs.rs", include_str!("docs.rs")),
